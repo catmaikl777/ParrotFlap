@@ -1,0 +1,4222 @@
+/* ================================================================
+   Parrot Flap — P2P-дуэль без границ
+   Чистый JS (ES2020+), Canvas 2D, сеть — WebRTC через Trystero.
+   Никакого собственного сервера: только статика + публичные релеи.
+
+   Сетевые техники (кратко):
+   • Client-Side Prediction — свой попугай симулируется мгновенно.
+   • Snapshot Interpolation — соперник рисуется на ~100 мс в прошлом.
+   • RTT через room.ping() — пинг в HUD и адаптивный буфер.
+   • Rollback — история состояний + пересчёт при позднем событии смерти.
+   • Два класса трафика: позиции (seq + отбрасывание устаревших) и
+     критические события (reliable-семантика: ack + дедупликация).
+   • Heartbeat каждые 2 с, таймаут 5 с, реконнект до 10 с.
+   ================================================================ */
+(function () {
+  'use strict';
+
+  /* ============================ утилиты ============================ */
+
+  const $ = (sel, root = document) => root.querySelector(sel);
+  const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
+
+  const TAU = Math.PI * 2;
+  const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
+  const lerp = (a, b, t) => a + (b - a) * t;
+  const smooth = t => t * t * (3 - 2 * t);
+  const now = () => Date.now();
+  const rand = (a, b) => a + Math.random() * (b - a);
+  const pick = arr => arr[(Math.random() * arr.length) | 0];
+
+  function hashString(str) {
+    let h = 2166136261 >>> 0;
+    for (let i = 0; i < str.length; i++) {
+      h ^= str.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    return h >>> 0;
+  }
+
+  // mulberry32: быстрый детерминированный ГПСЧ. Одинаковый seed + индекс
+  // трубы → одинаковая труба на обоих клиентах, без передачи геометрии.
+  function mulberry32(a) {
+    return function () {
+      a |= 0;
+      a = (a + 0x6d2b79f5) | 0;
+      let t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  function pipeRandom(seed, index) {
+    return mulberry32((seed ^ Math.imul(index + 1, 0x9e3779b1)) >>> 0);
+  }
+
+  function loadJSON(key, fallback) {
+    try {
+      const raw = localStorage.getItem(key);
+      if (!raw) return fallback;
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === 'object' ? parsed : fallback;
+    } catch (err) {
+      return fallback;
+    }
+  }
+
+  function saveJSON(key, value) {
+    try {
+      localStorage.setItem(key, JSON.stringify(value));
+    } catch (err) {
+      /* приватный режим — просто живём без сохранения */
+    }
+  }
+
+  function formatDate(ts) {
+    try {
+      return new Date(ts).toLocaleDateString('ru-RU', {
+        day: '2-digit',
+        month: '2-digit',
+        hour: '2-digit',
+        minute: '2-digit'
+      });
+    } catch (err) {
+      return '';
+    }
+  }
+
+  function hexToRgb(hex) {
+    const h = hex.replace('#', '');
+    return [
+      parseInt(h.slice(0, 2), 16),
+      parseInt(h.slice(2, 4), 16),
+      parseInt(h.slice(4, 6), 16)
+    ];
+  }
+
+  const rgb = (c, a = 1) => `rgba(${c[0] | 0},${c[1] | 0},${c[2] | 0},${a})`;
+  const mixRgb = (a, b, t) => [
+    lerp(a[0], b[0], t),
+    lerp(a[1], b[1], t),
+    lerp(a[2], b[2], t)
+  ];
+
+  /* ======================= конфигурация мира ======================= */
+
+  // Ширина мира динамическая: канвас растягивается на весь экран,
+  // высота мира фиксирована (700), поэтому VW = ширина_экрана / масштаб.
+  let VW = 400;
+  const VH = 700;
+  const GROUND_Y = 618;
+  // Позиция птицы по X подстраивается под ширину мира: на широком экране
+  // она дальше от левого края, чтобы был виден обзор впереди.
+  let BIRD_X = 118;
+  const BIRD_R = 13;
+
+  const GRAVITY = 1500;
+  const FLAP_V = -430;
+  const MAX_FALL = 900;
+
+  const PIPE_W = 66;
+  const GAP = 158;
+  const SPACING = 232;
+  const SPEED = 142;
+  const FIRST_PIPE = 430;
+
+  const FIXED_DT = 1 / 120;
+  const STEP_MS = 1000 / 120;
+
+  const MODE_TARGETS = { last: 1, sync: 1, bo3: 3, bo5: 5, bo7: 7 };
+  const MODE_NAMES = {
+    last: 'Кто последний',
+    sync: 'Синхронные трубы',
+    bo3: 'Best of 3',
+    bo5: 'Best of 5',
+    bo7: 'Best of 7'
+  };
+
+  const APP_ID = 'parrotflap.p2p.duel.v1';
+  const SETTINGS_KEY = 'parrotflap.settings.v2';
+  const LB_KEY = 'parrotflap.lb.v2';
+
+  const DEFAULT_SETTINGS = {
+    theme: 'dark',
+    muted: false,
+    species: 'ara',
+    name: '',
+    effects: true
+  };
+
+  /* ============================ звук ============================== */
+
+  class AudioManager {
+    constructor(settings) {
+      this.settings = settings;
+      this.ctx = null;
+      this.master = null;
+      this.sfxBus = null;
+      this.musicBus = null;
+      this.noiseBuf = null;
+      this.musicOn = false;
+      this.samples = {};
+      this.samplesLoading = false;
+      this.bgm = document.getElementById('bgm');
+      if (this.bgm) {
+        this.bgm.loop = true;
+        this.bgm.volume = settings.muted ? 0 : 0.3;
+      }
+    }
+
+    ensure() {
+      if (this.ctx) {
+        if (this.ctx.state === 'suspended') this.ctx.resume().catch(() => {});
+        return this.ctx;
+      }
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return null;
+      try {
+        this.ctx = new AC();
+      } catch (err) {
+        return null;
+      }
+      this.master = this.ctx.createGain();
+      this.master.gain.value = this.settings.muted ? 0 : 0.65;
+      this.master.connect(this.ctx.destination);
+
+      this.sfxBus = this.ctx.createGain();
+      this.sfxBus.gain.value = 0.95;
+      this.sfxBus.connect(this.master);
+
+      this.musicBus = this.ctx.createGain();
+      this.musicBus.gain.value = 0.0;
+      this.musicBus.connect(this.master);
+
+      this.loadSamples();
+      return this.ctx;
+    }
+
+    setMuted(muted) {
+      this.settings.muted = muted;
+      if (this.bgm) this.bgm.volume = muted ? 0 : 0.3;
+      if (!this.ctx) return;
+      const t = this.ctx.currentTime;
+      this.master.gain.cancelScheduledValues(t);
+      this.master.gain.setTargetAtTime(muted ? 0 : 0.65, t, 0.08);
+    }
+
+    // Звуки из папки sounds/. Если fetch/decode не удался (например, file://
+    // с запретом CORS), остаются синтезированные аналоги.
+    async loadSamples() {
+      if (this.samplesLoading) return;
+      this.samplesLoading = true;
+      const ctx = this.ctx;
+      if (!ctx) return;
+      const list = [
+        ['flap', 'sounds/flap.mp3'],
+        ['defeat', 'sounds/defeat.mp3']
+      ];
+      for (const [key, url] of list) {
+        try {
+          const res = await fetch(url);
+          if (!res.ok) continue;
+          const data = await res.arrayBuffer();
+          this.samples[key] = await new Promise((resolve, reject) => {
+            const p = ctx.decodeAudioData(data, resolve, reject);
+            if (p && typeof p.then === 'function') p.then(resolve).catch(reject);
+          });
+        } catch (err) {
+          /* тихо живём на синтезе */
+        }
+      }
+    }
+
+    playSample(key, gain, rate) {
+      const ctx = this.ctx;
+      if (!ctx || this.settings.muted) return false;
+      const buf = this.samples[key];
+      if (!buf) return false;
+      const src = ctx.createBufferSource();
+      src.buffer = buf;
+      src.playbackRate.value = rate || 1;
+      const g = ctx.createGain();
+      g.gain.value = gain != null ? gain : 0.8;
+      src.connect(g);
+      g.connect(this.sfxBus);
+      src.start();
+      return true;
+    }
+
+    tone(freq, dur, type = 'sine', gain = 0.18, slideTo = null, delay = 0, bus = null) {
+      const ctx = this.ensure();
+      if (!ctx || this.settings.muted) return;
+      const t0 = ctx.currentTime + delay;
+      const osc = ctx.createOscillator();
+      osc.type = type;
+      osc.frequency.setValueAtTime(Math.max(20, freq), t0);
+      if (slideTo) {
+        osc.frequency.exponentialRampToValueAtTime(Math.max(20, slideTo), t0 + dur);
+      }
+      const g = ctx.createGain();
+      g.gain.setValueAtTime(0.0001, t0);
+      g.gain.linearRampToValueAtTime(gain, t0 + 0.01);
+      g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+      osc.connect(g);
+      g.connect(bus || this.sfxBus);
+      osc.start(t0);
+      osc.stop(t0 + dur + 0.03);
+    }
+
+    noise(dur = 0.2, gain = 0.2, freq = 1200, q = 0.7, slideTo = null, delay = 0) {
+      const ctx = this.ensure();
+      if (!ctx || this.settings.muted) return;
+      if (!this.noiseBuf) {
+        const len = Math.floor(ctx.sampleRate * 1.2);
+        this.noiseBuf = ctx.createBuffer(1, len, ctx.sampleRate);
+        const data = this.noiseBuf.getChannelData(0);
+        for (let i = 0; i < len; i++) data[i] = Math.random() * 2 - 1;
+      }
+      const t0 = ctx.currentTime + delay;
+      const src = ctx.createBufferSource();
+      src.buffer = this.noiseBuf;
+      src.loop = true;
+      const filter = ctx.createBiquadFilter();
+      filter.type = 'bandpass';
+      filter.frequency.setValueAtTime(freq, t0);
+      filter.Q.value = q;
+      if (slideTo) filter.frequency.exponentialRampToValueAtTime(Math.max(40, slideTo), t0 + dur);
+      const g = ctx.createGain();
+      g.gain.setValueAtTime(0.0001, t0);
+      g.gain.linearRampToValueAtTime(gain, t0 + 0.008);
+      g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+      src.connect(filter);
+      filter.connect(g);
+      g.connect(this.sfxBus);
+      src.start(t0);
+      src.stop(t0 + dur + 0.02);
+    }
+
+    flap() {
+      if (this.playSample('flap', 0.72, 0.95 + Math.random() * 0.1)) return;
+      this.noise(0.085, 0.16, 1400, 1.1, 500);
+      this.tone(520, 0.09, 'triangle', 0.1, 280);
+    }
+
+    point() {
+      this.tone(880, 0.09, 'triangle', 0.14);
+      this.tone(1320, 0.14, 'triangle', 0.09, null, 0.06);
+    }
+
+    bonus(kind) {
+      const base = kind === 2 ? 660 : 740;
+      [0, 4, 7].forEach((semitone, i) => {
+        const f = base * Math.pow(2, semitone / 12);
+        this.tone(f, 0.13, 'triangle', 0.11, null, i * 0.055);
+      });
+    }
+
+    star() {
+      [880, 1108, 1320, 1760].forEach((f, i) => {
+        this.tone(f, 0.22, 'sine', 0.09, null, i * 0.05);
+      });
+    }
+
+    crash() {
+      const played = this.playSample('defeat', 0.9);
+      this.noise(0.42, played ? 0.14 : 0.32, 850, 0.6, 110);
+      if (!played) this.tone(110, 0.4, 'sawtooth', 0.16, 45);
+    }
+
+    win() {
+      [523.25, 659.25, 783.99, 1046.5].forEach((f, i) => {
+        this.tone(f, 0.26, 'triangle', 0.13, null, i * 0.11);
+      });
+    }
+
+    lose() {
+      [392, 329.6, 261.6].forEach((f, i) => {
+        this.tone(f, 0.3, 'triangle', 0.12, null, i * 0.13);
+      });
+    }
+
+    // Фоновая музыка — файл sounds/music.wav (спокойный эмбиент-луп).
+    startMusic() {
+      const bgm = this.bgm || (this.bgm = document.getElementById('bgm'));
+      if (!bgm) return;
+      bgm.loop = true;
+      bgm.volume = this.settings.muted ? 0 : 0.3;
+      this.musicOn = true;
+      const p = bgm.play();
+      if (p && typeof p.catch === 'function') {
+        p.catch(() => {
+          this.musicOn = false;
+        });
+      }
+    }
+
+    stopMusic() {
+      this.musicOn = false;
+      if (this.bgm) this.bgm.pause();
+    }
+  }
+
+  /* ========================= лидерборд ============================ */
+
+  class Leaderboard {
+    constructor() {
+      this.data = loadJSON(LB_KEY, null) || {
+        solo: [],
+        duels: [],
+        history: [],
+        streaks: [],
+        session: { soloRuns: 0, duels: 0, wins: 0, best: 0, streak: 0, bestStreak: 0 }
+      };
+      if (!Array.isArray(this.data.solo)) this.data.solo = [];
+      if (!Array.isArray(this.data.duels)) this.data.duels = [];
+      if (!Array.isArray(this.data.history)) this.data.history = [];
+      if (!Array.isArray(this.data.streaks)) this.data.streaks = [];
+      if (!this.data.session) this.data.session = {
+        soloRuns: 0, duels: 0, wins: 0, best: 0, streak: 0, bestStreak: 0
+      };
+      this.newId = null;
+      this.tab = 'solo';
+    }
+
+    save() {
+      saveJSON(LB_KEY, this.data);
+    }
+
+    uid() {
+      return now().toString(36) + '-' + Math.random().toString(36).slice(2, 7);
+    }
+
+    get soloBest() {
+      return this.data.solo.reduce((m, e) => Math.max(m, e.score), 0);
+    }
+
+    addSolo(score, species) {
+      const entry = { id: this.uid(), score, at: now(), species };
+      this.data.solo.push(entry);
+      this.data.solo.sort((a, b) => b.score - a.score || b.at - a.at);
+      this.data.solo = this.data.solo.slice(0, 30);
+      const s = this.data.session;
+      s.soloRuns++;
+      s.best = Math.max(s.best, score);
+      this.newId = entry.id;
+      this.save();
+      return entry;
+    }
+
+    addDuel(info) {
+      const entry = {
+        id: this.uid(),
+        at: now(),
+        win: !!info.win,
+        draw: !!info.draw,
+        myScore: info.myScore | 0,
+        oppScore: info.oppScore | 0,
+        mode: info.mode || 'last'
+      };
+      this.data.duels.push(entry);
+      this.data.duels.sort((a, b) => b.myScore - a.myScore || b.at - a.at);
+      this.data.duels = this.data.duels.slice(0, 40);
+
+      this.data.history.unshift(entry);
+      this.data.history = this.data.history.slice(0, 10);
+
+      const s = this.data.session;
+      s.duels++;
+      if (entry.win) {
+        s.wins++;
+        s.streak++;
+        s.bestStreak = Math.max(s.bestStreak, s.streak);
+        // Отдельный топ серий побед — «зал славы по победам».
+        this.data.streaks.push({ id: entry.id, len: s.streak, at: entry.at, mode: entry.mode });
+        this.data.streaks.sort((a, b) => b.len - a.len || b.at - a.at);
+        this.data.streaks = this.data.streaks.slice(0, 30);
+      } else if (!entry.draw) {
+        s.streak = 0;
+      }
+      this.newId = entry.id;
+      this.save();
+      return entry;
+    }
+
+    clear() {
+      this.data = {
+        solo: [],
+        duels: [],
+        history: [],
+        streaks: [],
+        session: { soloRuns: 0, duels: 0, wins: 0, best: 0, streak: 0, bestStreak: 0 }
+      };
+      this.newId = null;
+      this.save();
+    }
+
+    topSolo(n = 10) {
+      return this.data.solo.slice(0, n);
+    }
+
+    topDuels(n = 10) {
+      return this.data.duels.slice(0, n);
+    }
+
+    history(n = 10) {
+      return this.data.history.slice(0, n);
+    }
+
+    topStreaks(n = 10) {
+      return this.data.streaks.slice(0, n);
+    }
+  }
+
+  /* ======================= палитры и птицы ======================== */
+
+  const PAL = {
+    skyTop: [hexToRgb('#79d9ef'), hexToRgb('#061528')],
+    skyBot: [hexToRgb('#d9f7f0'), hexToRgb('#143552')],
+    sun: [hexToRgb('#fff3c4'), hexToRgb('#e8f1ff')],
+    mountainFar: [hexToRgb('#8fcfc8'), hexToRgb('#132c42')],
+    mountainNear: [hexToRgb('#57a8a5'), hexToRgb('#0d2133')],
+    jungle: [hexToRgb('#2b7f5c'), hexToRgb('#08211f')],
+    jungleDark: [hexToRgb('#1c5f45'), hexToRgb('#06191a')],
+    leaf: [hexToRgb('#2f8f5d'), hexToRgb('#0a2b26')],
+    leafFront: [hexToRgb('#1d5c3e'), hexToRgb('#041413')],
+    ground: [hexToRgb('#dcc98d'), hexToRgb('#2f3a33')],
+    groundDark: [hexToRgb('#c2ab6b'), hexToRgb('#232c27')],
+    bamboo: [hexToRgb('#93c94f'), hexToRgb('#33502c')],
+    bambooLight: [hexToRgb('#c7e987'), hexToRgb('#4c6b3b')],
+    bambooDark: [hexToRgb('#5f9a35'), hexToRgb('#1e3520')],
+    nightTint: [hexToRgb('#ffd9a0'), hexToRgb('#0a1830')]
+  };
+
+  const col = (key, t, a = 1) => rgb(mixRgb(PAL[key][0], PAL[key][1], clamp(t, 0, 1)), a);
+
+  const SPECIES = {
+    ara: {
+      body: '#e63946', bodyLight: '#ff7373', head: '#e63946', wing: '#24549a',
+      wingAccent: '#ffd166', tail: '#2a6fdb', beak: '#e7e2d6', beakLower: '#c9c2b4',
+      cheek: '#f8f2e4'
+    },
+    cockatoo: {
+      body: '#f2ece0', bodyLight: '#fffdf6', head: '#f5f1e7', wing: '#ded2bc',
+      wingAccent: '#ffc93c', tail: '#ece3d2', beak: '#4b4b4b', beakLower: '#3a3a3a',
+      crest: '#ffd166'
+    },
+    grey: {
+      body: '#8d99a6', bodyLight: '#b9c3cc', head: '#8d99a6', wing: '#68707a',
+      wingAccent: '#c0392b', tail: '#c0392b', beak: '#2f2f2f', beakLower: '#232323'
+    }
+  };
+
+  const SPECIES_NAMES = { ara: 'Ара', cockatoo: 'Какаду', grey: 'Жако' };
+
+  function drawParrot(ctx, x, y, rot, species, wingPhase, opts) {
+    const S = SPECIES[species] || SPECIES.ara;
+    const o = opts || {};
+    const scale = o.scale || 1;
+    const amp = o.wingAmp != null ? o.wingAmp : 0.5;
+
+    ctx.save();
+    ctx.globalAlpha = o.alpha != null ? o.alpha : 1;
+    ctx.translate(x, y);
+    ctx.rotate(rot);
+    ctx.scale(scale, scale);
+
+    // хвост
+    ctx.fillStyle = S.tail;
+    ctx.beginPath();
+    ctx.moveTo(-11, 2);
+    ctx.lineTo(-31, 10 + Math.sin(wingPhase) * 2.5);
+    ctx.lineTo(-29, 16);
+    ctx.lineTo(-9, 9);
+    ctx.closePath();
+    ctx.fill();
+    ctx.globalAlpha *= 0.82;
+    ctx.beginPath();
+    ctx.moveTo(-10, 6);
+    ctx.lineTo(-28, 16);
+    ctx.lineTo(-22, 19);
+    ctx.lineTo(-7, 12);
+    ctx.closePath();
+    ctx.fill();
+    ctx.globalAlpha = o.alpha != null ? o.alpha : 1;
+
+    // тело
+    const grad = ctx.createLinearGradient(-16, -13, 15, 14);
+    grad.addColorStop(0, S.bodyLight);
+    grad.addColorStop(0.7, S.body);
+    grad.addColorStop(1, S.body);
+    ctx.fillStyle = grad;
+    ctx.beginPath();
+    ctx.ellipse(0, 0, 17, 13, -0.05, 0, TAU);
+    ctx.fill();
+
+    // крыло
+    const wingAngle = Math.sin(wingPhase) * amp - 0.12;
+    ctx.save();
+    ctx.translate(-2, 1);
+    ctx.rotate(wingAngle);
+    ctx.fillStyle = S.wing;
+    ctx.beginPath();
+    ctx.ellipse(-4, 4.5, 13.5, 6.8, -0.18, 0, TAU);
+    ctx.fill();
+    ctx.fillStyle = S.wingAccent;
+    ctx.beginPath();
+    ctx.ellipse(-10, 6.5, 8, 3, -0.18, 0, TAU);
+    ctx.fill();
+    ctx.restore();
+
+    // голова
+    ctx.fillStyle = S.head;
+    ctx.beginPath();
+    ctx.arc(12, -8, 9.6, 0, TAU);
+    ctx.fill();
+
+    // щека
+    if (S.cheek) {
+      ctx.fillStyle = S.cheek;
+      ctx.beginPath();
+      ctx.arc(15.5, -9.5, 5.4, 0, TAU);
+      ctx.fill();
+    }
+
+    // хохолок
+    if (S.crest) {
+      ctx.fillStyle = S.crest;
+      for (let i = 0; i < 3; i++) {
+        const a = -1.9 + i * 0.42;
+        ctx.save();
+        ctx.translate(9.5, -16.5);
+        ctx.rotate(a + Math.sin(wingPhase) * 0.06);
+        ctx.beginPath();
+        ctx.moveTo(0, 0);
+        ctx.quadraticCurveTo(3.5, -7 - i, 8, -2.4);
+        ctx.quadraticCurveTo(4, -1, 0, 2.4);
+        ctx.closePath();
+        ctx.fill();
+        ctx.restore();
+      }
+    }
+
+    // клюв
+    ctx.fillStyle = S.beak;
+    ctx.beginPath();
+    ctx.moveTo(19.5, -11);
+    ctx.quadraticCurveTo(30, -12.5, 28, -4.6);
+    ctx.quadraticCurveTo(23.5, -3.4, 19, -5.4);
+    ctx.closePath();
+    ctx.fill();
+    ctx.fillStyle = S.beakLower || S.beak;
+    ctx.beginPath();
+    ctx.moveTo(19.5, -6);
+    ctx.quadraticCurveTo(25.5, -2, 21.5, 1.6);
+    ctx.lineTo(18, -2);
+    ctx.closePath();
+    ctx.fill();
+
+    // глаз
+    ctx.fillStyle = '#ffffff';
+    ctx.beginPath();
+    ctx.arc(15.8, -11.4, 2.7, 0, TAU);
+    ctx.fill();
+    ctx.fillStyle = '#11161a';
+    ctx.beginPath();
+    ctx.arc(16.5, -11.4, 1.4, 0, TAU);
+    ctx.fill();
+    ctx.fillStyle = 'rgba(255,255,255,.92)';
+    ctx.beginPath();
+    ctx.arc(17, -12, 0.55, 0, TAU);
+    ctx.fill();
+
+    ctx.restore();
+  }
+
+  /* ========================= частицы ============================== */
+
+  class Particle {
+    constructor() {
+      this.active = false;
+      this.x = 0;
+      this.y = 0;
+      this.vx = 0;
+      this.vy = 0;
+      this.life = 0;
+      this.maxLife = 1;
+      this.size = 2;
+      this.rot = 0;
+      this.vr = 0;
+      this.color = '#fff';
+      this.kind = 'feather';
+      this.gravity = 220;
+    }
+  }
+
+  class Particles {
+    constructor(max = 240) {
+      this.max = max;
+      this.items = [];
+      for (let i = 0; i < max; i++) this.items.push(new Particle());
+      this.cursor = 0;
+    }
+
+    spawn(cfg) {
+      if (!this.max) return;
+      const p = this.items[this.cursor];
+      this.cursor = (this.cursor + 1) % this.items.length;
+      p.active = true;
+      p.x = cfg.x;
+      p.y = cfg.y;
+      p.vx = cfg.vx || 0;
+      p.vy = cfg.vy || 0;
+      p.life = cfg.life || 1;
+      p.maxLife = p.life;
+      p.size = cfg.size || 2.5;
+      p.rot = cfg.rot || Math.random() * TAU;
+      p.vr = cfg.vr != null ? cfg.vr : rand(-4, 4);
+      p.color = cfg.color || '#ffd166';
+      p.kind = cfg.kind || 'feather';
+      p.gravity = cfg.gravity != null ? cfg.gravity : 220;
+    }
+
+    flap(x, y, color) {
+      for (let i = 0; i < 3; i++) {
+        this.spawn({
+          x: x - 12,
+          y: y + rand(-4, 6),
+          vx: rand(-80, -30),
+          vy: rand(-30, 40),
+          life: rand(0.5, 0.9),
+          size: rand(1.8, 3.4),
+          color,
+          kind: 'feather',
+          gravity: 140
+        });
+      }
+    }
+
+    crash(x, y, color) {
+      for (let i = 0; i < 16; i++) {
+        const a = Math.random() * TAU;
+        const s = rand(40, 240);
+        this.spawn({
+          x,
+          y,
+          vx: Math.cos(a) * s,
+          vy: Math.sin(a) * s - 60,
+          life: rand(0.6, 1.3),
+          size: rand(2, 4.6),
+          color,
+          kind: i % 3 === 0 ? 'spark' : 'feather',
+          gravity: 320
+        });
+      }
+    }
+
+    sparkle(x, y, color) {
+      for (let i = 0; i < 8; i++) {
+        const a = Math.random() * TAU;
+        const s = rand(30, 130);
+        this.spawn({
+          x,
+          y,
+          vx: Math.cos(a) * s,
+          vy: Math.sin(a) * s,
+          life: rand(0.3, 0.7),
+          size: rand(1.5, 3),
+          color,
+          kind: 'spark',
+          gravity: 60
+        });
+      }
+    }
+
+    update(dt) {
+      for (let i = 0; i < this.items.length; i++) {
+        const p = this.items[i];
+        if (!p.active) continue;
+        p.life -= dt;
+        if (p.life <= 0) {
+          p.active = false;
+          continue;
+        }
+        p.vy += p.gravity * dt;
+        p.vx *= 1 - Math.min(0.9, dt * 1.6);
+        p.x += p.vx * dt;
+        p.y += p.vy * dt;
+        p.rot += p.vr * dt;
+      }
+    }
+
+    draw(ctx) {
+      for (let i = 0; i < this.items.length; i++) {
+        const p = this.items[i];
+        if (!p.active) continue;
+        const a = clamp(p.life / p.maxLife, 0, 1);
+        ctx.save();
+        ctx.globalAlpha = a;
+        ctx.translate(p.x, p.y);
+        ctx.rotate(p.rot);
+        ctx.fillStyle = p.color;
+        if (p.kind === 'spark') {
+          ctx.beginPath();
+          ctx.arc(0, 0, p.size * 0.7, 0, TAU);
+          ctx.fill();
+        } else {
+          ctx.beginPath();
+          ctx.ellipse(0, 0, p.size * 1.9, p.size * 0.75, 0, 0, TAU);
+          ctx.fill();
+        }
+        ctx.restore();
+      }
+    }
+
+    reset() {
+      for (const p of this.items) p.active = false;
+    }
+  }
+
+  /* ======================= трубы и геометрия ====================== */
+
+  class Pipe {
+    constructor(index) {
+      this.index = index;
+      this.x = FIRST_PIPE + index * SPACING;
+      this.gapY = 300;
+      this.fruit = 0;
+      this.fy = 300;
+      this.sway = 0;
+      this.gap = GAP;
+    }
+
+    static create(seed, index) {
+      const rnd = pipeRandom(seed, index);
+      const p = new Pipe(index);
+      const minCenter = 108;
+      const maxCenter = GROUND_Y - 108;
+      p.gapY = minCenter + rnd() * (maxCenter - minCenter);
+      p.sway = rnd() * TAU;
+
+      const roll = rnd();
+      if (roll < 0.15) p.fruit = 1; // банан +1
+      else if (roll < 0.23) p.fruit = 2; // манго +3
+      else if (roll < 0.265) p.fruit = 3; // звезда
+
+      p.fy = clamp(p.gapY + (rnd() - 0.5) * 52, p.gapY - GAP / 2 + 26, p.gapY + GAP / 2 - 26);
+      return p;
+    }
+
+    topHeight() {
+      return this.gapY - this.gap / 2;
+    }
+
+    bottomY() {
+      return this.gapY + this.gap / 2;
+    }
+  }
+
+  class PipeField {
+    constructor(seed) {
+      this.seed = seed >>> 0;
+      this.cache = new Map();
+    }
+
+    get(index) {
+      let p = this.cache.get(index);
+      if (!p) {
+        p = Pipe.create(this.seed, index);
+        this.cache.set(index, p);
+      }
+      return p;
+    }
+
+    range(distance, padding = 140) {
+      const base = Math.floor((distance - FIRST_PIPE + BIRD_X) / SPACING);
+      // На широком экране впереди должно быть видно больше труб.
+      const ahead = Math.ceil((VW + 260) / SPACING);
+      return {
+        from: Math.max(0, base - 2),
+        to: Math.max(0, base + ahead)
+      };
+    }
+
+    visible(distance) {
+      const out = [];
+      const r = this.range(distance);
+      for (let i = r.from; i <= r.to; i++) {
+        const p = this.get(i);
+        const sx = BIRD_X + (p.x - distance);
+        if (sx > -PIPE_W - 60 && sx < VW + 60) out.push({ pipe: p, sx });
+      }
+      return out;
+    }
+
+    // Круг против прямоугольников труб. Возвращает трубу при столкновении.
+    hitTest(distance, y, r = BIRD_R * 0.86) {
+      const rng = this.range(distance);
+      for (let i = rng.from; i <= rng.to; i++) {
+        const p = this.get(i);
+        const sx = BIRD_X + (p.x - distance);
+        if (sx > BIRD_X + r || sx + PIPE_W < BIRD_X - r) continue;
+
+        const topH = p.topHeight();
+        if (circleRect(BIRD_X, y, r, sx, -400, PIPE_W, topH + 400)) return p;
+        if (circleRect(BIRD_X, y, r, sx, p.bottomY(), PIPE_W, GROUND_Y - p.bottomY() + 60)) return p;
+      }
+      return null;
+    }
+  }
+
+  function circleRect(cx, cy, r, rx, ry, rw, rh) {
+    const nx = clamp(cx, rx, rx + rw);
+    const ny = clamp(cy, ry, ry + rh);
+    const dx = cx - nx;
+    const dy = cy - ny;
+    return dx * dx + dy * dy <= r * r;
+  }
+
+  /* ========================= попугай ============================== */
+
+  class Parrot {
+    constructor(species = 'ara') {
+      this.species = species;
+      this.reset(0);
+    }
+
+    reset(offsetDistance = 0) {
+      this.y = 300;
+      this.vy = 0;
+      this.distance = offsetDistance;
+      this.alive = true;
+      this.rot = 0;
+      this.spin = 0;
+      this.score = 0;
+      this.pipes = 0;
+      this.invUntil = 0;
+      this.wing = Math.random() * TAU;
+      this.wingKick = 0;
+      this.collected = new Set();
+      this.deadAt = 0;
+    }
+
+    flap() {
+      if (!this.alive) return false;
+      this.vy = FLAP_V;
+      this.wingKick = 1;
+      this.wing = 0;
+      return true;
+    }
+
+    // Физика детерминирована: фиксированный шаг + отсутствие случайности.
+    step(dt, speed = SPEED) {
+      this.wing += dt * 15;
+      this.wingKick *= Math.pow(0.02, dt);
+
+      if (this.alive) {
+        this.vy = Math.min(MAX_FALL, this.vy + GRAVITY * dt);
+        this.y += this.vy * dt;
+        this.distance += speed * dt;
+        this.rot = clamp(this.vy / 900, -0.55, 1.15);
+      } else {
+        this.vy = Math.min(MAX_FALL, this.vy + GRAVITY * dt);
+        this.y = Math.min(GROUND_Y - BIRD_R, this.y + this.vy * dt);
+        if (this.y >= GROUND_Y - BIRD_R) {
+          this.y = GROUND_Y - BIRD_R;
+          this.vy = 0;
+        }
+        this.spin += dt * 3.4;
+        this.rot += dt * 3.4;
+      }
+    }
+
+    snapshot(tick) {
+      return {
+        tick,
+        y: this.y,
+        v: this.vy,
+        d: this.distance,
+        sc: this.score,
+        p: this.pipes,
+        a: this.alive ? 1 : 0,
+        inv: this.invUntil,
+        col: Array.from(this.collected)
+      };
+    }
+
+    restore(rec) {
+      this.y = rec.y;
+      this.vy = rec.v;
+      this.distance = rec.d;
+      this.score = rec.sc;
+      this.pipes = rec.p;
+      this.alive = !!rec.a;
+      this.invUntil = rec.inv;
+      this.collected = new Set(rec.col);
+    }
+  }
+
+  /* ================= история состояний (rollback) ================= */
+
+  class SimHistory {
+    constructor(capacity = 720) {
+      this.capacity = capacity;
+      this.records = [];
+    }
+
+    clear() {
+      this.records.length = 0;
+    }
+
+    push(rec) {
+      this.records.push(rec);
+      if (this.records.length > this.capacity) this.records.shift();
+    }
+
+    find(tick) {
+      const arr = this.records;
+      if (!arr.length) return null;
+      if (tick <= arr[0].tick) return arr[0];
+      if (tick >= arr[arr.length - 1].tick) return arr[arr.length - 1];
+      let lo = 0;
+      let hi = arr.length - 1;
+      while (lo <= hi) {
+        const mid = (lo + hi) >> 1;
+        if (arr[mid].tick === tick) return arr[mid];
+        if (arr[mid].tick < tick) lo = mid + 1;
+        else hi = mid - 1;
+      }
+      return arr[Math.max(0, Math.min(arr.length - 1, hi))];
+    }
+
+    get size() {
+      return this.records.length;
+    }
+  }
+
+  /* ========================= сеть (Trystero) ====================== */
+
+  // Публичные релеи — только для сигнализации (обмена SDP). Игровые данные
+  // идут напрямую между браузерами по WebRTC DataChannel.
+  class NetworkManager {
+    constructor() {
+      this.joinRoomFn = null;
+      this.source = '';
+      this.room = null;
+      this.roomCode = '';
+      this.config = null;
+
+      this.selfId = '';
+      this.selfPeerId = '';
+      this.peer = null;
+
+      this.status = 'idle';
+      this.available = false;
+
+      this.actHello = null;
+      this.actState = null;
+      this.actEvent = null;
+      this.actAck = null;
+      this.actClock = null;
+
+      this.handlers = {
+        joined: null,
+        hello: null,
+        state: null,
+        dead: null,
+        event: null,
+        lost: null,
+        restored: null,
+        failed: null,
+        status: null
+      };
+
+      this.seq = 0;
+      this.lastSeqSeen = -1;
+      this.peerSamples = [];
+
+      this.eventSeq = 0;
+      this.pending = new Map();
+      this.ackQueue = [];
+      this.ackTimer = null;
+      this.seenEvents = new Set();
+
+      this.rtt = 0;
+      this.rttSamples = [];
+      this.jitter = 0;
+
+      this.clockOffset = 0;
+      this.clockSamples = [];
+      this.clockCount = 0;
+
+      this.lastHeard = 0;
+      this.linkDown = false;
+      this.recovering = false;
+      this.reconnectDeadline = 0;
+      this.reconnectTimer = null;
+      this.helloRetries = 0;
+      this.helloDone = false;
+
+      this.timers = { heartbeat: null, sync: null, resend: null, hello: null };
+      this.intentionalLeave = false;
+    }
+
+    attach(joinRoom, source) {
+      this.joinRoomFn = typeof joinRoom === 'function' ? joinRoom : null;
+      this.source = source || '';
+      this.available = !!this.joinRoomFn;
+      this.setStatus(this.available ? 'idle' : 'unavailable');
+    }
+
+    setStatus(status) {
+      this.status = status;
+      if (this.handlers.status) this.handlers.status(status);
+    }
+
+    static randomCode(len = 6) {
+      const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+      let out = '';
+      for (let i = 0; i < len; i++) out += alphabet[(Math.random() * alphabet.length) | 0];
+      return out;
+    }
+
+    static normalizeCode(code) {
+      return String(code || '')
+        .toUpperCase()
+        .replace(/[^A-Z0-9]/g, '')
+        .slice(0, 8);
+    }
+
+    onPeerState(fn) { this.handlers.state = fn; }
+    onPeerDead(fn) { this.handlers.dead = fn; }
+    onPeerEvent(fn) { this.handlers.event = fn; }
+    onPeerJoin(fn) { this.handlers.joined = fn; }
+    onPeerHello(fn) { this.handlers.hello = fn; }
+    onPeerLost(fn) { this.handlers.lost = fn; }
+    onPeerRestored(fn) { this.handlers.restored = fn; }
+    onReconnectFailed(fn) { this.handlers.failed = fn; }
+    onStatus(fn) { this.handlers.status = fn; }
+
+    getPing() {
+      return this.rtt;
+    }
+
+    get isConnected() {
+      return !!this.peer;
+    }
+
+    // Хост выбирается детерминированно по паре userId|peerId — без
+    // переговоров и без «кто первый нажал».
+    isHost() {
+      if (!this.peer) return true;
+      // Сравниваем именно peerId: он есть у обеих сторон и не зависит от
+      // того, успел ли прийти userId в контексте onPeerJoin.
+      const my = this.selfPeerId || this.selfId || '';
+      const other = this.peer.peerId || '';
+      if (!my || !other) return true;
+      return my < other;
+    }
+
+    async connect(roomCode) {
+      if (!this.joinRoomFn) throw new Error('Сетевой модуль Trystero не загрузился');
+      const code = NetworkManager.normalizeCode(roomCode);
+      if (code.length < 4) throw new Error('Слишком короткий код комнаты');
+
+      await this.leave(true);
+
+      this.roomCode = code;
+      this.intentionalLeave = false;
+      this.helloDone = false;
+      this.helloRetries = 0;
+      this.lastSeqSeen = -1;
+      this.peerSamples.length = 0;
+      this.seenEvents.clear();
+      this.pending.clear();
+      this.rttSamples.length = 0;
+      this.clockSamples.length = 0;
+      this.clockCount = 0;
+      this.clockOffset = 0;
+      this.setStatus('joining');
+
+      const fresh = /(?:\?|&)fresh=1(?:&|$)/.test(location.search);
+      this.config = {
+        appId: APP_ID,
+        maxUsers: 2,
+        identity: fresh ? 'none' : 'local',
+        relayConfig: { redundancy: 3, warnOnRelayFailure: false }
+      };
+
+      try {
+        this.room = this.joinRoomFn(this.config, code);
+        this.bindRoom();
+        const self = await this.room.getSelf();
+        this.selfId = self.userId || '';
+        this.selfPeerId = self.peerId || '';
+        this.setStatus('waiting');
+        this.startLoops();
+        this.gameToast('Комната ' + code + ' создана. Ждём соперника.');
+      } catch (err) {
+        console.warn('[ParrotFlap] join failed', err);
+        this.setStatus('error');
+        throw err;
+      }
+    }
+
+    bindRoom() {
+      const room = this.room;
+      if (!room) return;
+
+      this.actHello = room.makeAction('pf-hello');
+      this.actState = room.makeAction('pf-state');
+      this.actEvent = room.makeAction('pf-event');
+      this.actAck = room.makeAction('pf-ack');
+      this.actClock = room.makeAction('pf-clock');
+
+      this.actHello.onMessage((data, ctx) => this.handleHello(data, ctx));
+      this.actState.onMessage((data, ctx) => this.handleState(data, ctx));
+      this.actEvent.onMessage((data, ctx) => this.handleEvent(data, ctx));
+      this.actAck.onMessage((data, ctx) => this.handleAck(data, ctx));
+      this.actClock.onMessage((data, ctx) => this.handleClock(data, ctx));
+
+      room.onPeerJoin(ctx => this.handlePeerJoin(ctx));
+      room.onPeerLeave(ctx => this.handlePeerLeave(ctx));
+      room.onError(err => {
+        console.warn('[ParrotFlap] room error', err && err.code, err && err.message);
+        if (err && err.code === 'room-full') this.gameToast('Комната заполнена (максимум 2 игрока)');
+        if (err && err.code === 'peer-connect-failed') {
+          this.gameToast('Не удалось установить прямое соединение. Нужен TURN или другая сеть.');
+        }
+      });
+    }
+
+    gameToast(text) {
+      if (this.handlers.toast) this.handlers.toast(text);
+    }
+
+    /* ------------------------ присутствие ------------------------ */
+
+    handlePeerJoin(ctx) {
+      const peerId = typeof ctx === 'string' ? ctx : ctx && ctx.peerId;
+      const userId = (ctx && typeof ctx === 'object' && ctx.userId) || peerId;
+      if (!peerId) return;
+
+      const wasDown = this.linkDown || this.recovering;
+
+      this.peer = {
+        peerId,
+        userId,
+        name: 'Соперник',
+        species: 'grey'
+      };
+      this.lastHeard = now();
+      this.linkDown = false;
+      this.recovering = false;
+      if (this.reconnectTimer) {
+        clearTimeout(this.reconnectTimer);
+        this.reconnectTimer = null;
+      }
+      this.setStatus('connected');
+      this.sendHello(false);
+      this.sendClockQuery();
+      this.ping();
+
+      if (this.handlers.joined) this.handlers.joined(this.peer);
+      if (wasDown && this.handlers.restored) this.handlers.restored(this.peer);
+    }
+
+    handlePeerLeave(ctx) {
+      const peerId = typeof ctx === 'string' ? ctx : ctx && ctx.peerId;
+      if (this.peer && peerId && this.peer.peerId !== peerId) return;
+      this.peer = null;
+      if (this.intentionalLeave) return;
+      this.beginRecovery('leave');
+    }
+
+    sendHello(isAck) {
+      if (!this.actHello) return;
+      this.safeSend(this.actHello, {
+        v: 1,
+        nm: this.gameName || 'Попугай',
+        sp: this.gameSpecies || 'ara',
+        ack: isAck ? 1 : 0
+      });
+    }
+
+    handleHello(data, ctx) {
+      if (!data) return;
+      this.lastHeard = now();
+      if (this.peer) {
+        this.peer.name = String(data.nm || 'Соперник').slice(0, 16);
+        this.peer.species = SPECIES[data.sp] ? data.sp : 'grey';
+      }
+      if (!data.ack) this.sendHello(true);
+      if (!this.helloDone) {
+        this.helloDone = true;
+        if (this.handlers.hello) this.handlers.hello(this.peer);
+      }
+    }
+
+    /* ------------------------- состояние ------------------------ */
+
+    sendState(payload) {
+      if (!this.actState || !this.peer) return;
+      this.seq++;
+      this.safeSend(this.actState, Object.assign({ s: this.seq, t: now() }, payload));
+    }
+
+    handleState(data) {
+      if (!data) return;
+      this.lastHeard = now();
+      this.linkDown = false;
+
+      // Эмуляция unreliable-канала: устаревшие снапшоты выбрасываем.
+      // Позиции теряют смысл за 50 мс, поэтому порядок важнее полноты.
+      const seq = data.s | 0;
+      if (seq <= this.lastSeqSeen) return;
+      this.lastSeqSeen = seq;
+
+      const sample = {
+        at: now(),
+        y: data.y,
+        v: data.v,
+        d: data.d,
+        sc: data.sc | 0,
+        a: data.a ? 1 : 0,
+        inv: data.i ? 1 : 0
+      };
+      this.peerSamples.push(sample);
+      if (this.peerSamples.length > 24) this.peerSamples.shift();
+
+      if (this.handlers.state) this.handlers.state(sample, data);
+    }
+
+    /* -------------------- критические события -------------------- */
+
+    sendEvent(type, extra) {
+      if (!this.actEvent || !this.peer) return null;
+      const id = this.eventSeq.toString(36) + '.' + Math.random().toString(36).slice(2, 6);
+      this.eventSeq++;
+      const payload = Object.assign({ id, type, t: now() }, extra || {});
+      this.pending.set(id, { payload, tries: 0, next: 0 });
+      this.dispatch(payload);
+      return id;
+    }
+
+    dispatch(payload) {
+      this.safeSend(this.actEvent, payload);
+      const rec = this.pending.get(payload.id);
+      if (rec) {
+        rec.tries++;
+        rec.next = now() + 450;
+      }
+    }
+
+    handleEvent(data) {
+      if (!data || !data.id) return;
+      this.lastHeard = now();
+      this.linkDown = false;
+
+      // Подтверждаем получение — даже дубликат (отправитель просто не увидел ack).
+      this.ackQueue.push(data.id);
+      this.flushAcksSoon();
+
+      if (this.seenEvents.has(data.id)) return;
+      this.seenEvents.add(data.id);
+      if (this.seenEvents.size > 600) {
+        this.seenEvents.clear();
+        this.seenEvents.add(data.id);
+      }
+
+      if (data.type === 'DEATH' && this.handlers.dead) this.handlers.dead(data);
+      if (this.handlers.event) this.handlers.event(data);
+    }
+
+    flushAcksSoon() {
+      if (this.ackTimer) return;
+      this.ackTimer = setTimeout(() => {
+        this.ackTimer = null;
+        const ids = this.ackQueue.splice(0, 80);
+        if (ids.length && this.actAck) this.safeSend(this.actAck, { ids });
+      }, 25);
+    }
+
+    handleAck(data) {
+      if (!data || !Array.isArray(data.ids)) return;
+      this.lastHeard = now();
+      for (const id of data.ids) this.pending.delete(id);
+    }
+
+    resendPending() {
+      if (!this.peer) return;
+      const t = now();
+      for (const [id, rec] of this.pending) {
+        if (t >= rec.next) {
+          if (rec.tries >= 8) {
+            this.pending.delete(id);
+          } else {
+            this.dispatch(rec.payload);
+          }
+        }
+      }
+    }
+
+    /* -------------------------- часы ---------------------------- */
+
+    sendClockQuery() {
+      if (!this.actClock || !this.peer) return;
+      this.safeSend(this.actClock, { k: 'q', t0: now() });
+    }
+
+    handleClock(data) {
+      if (!data) return;
+      this.lastHeard = now();
+      if (data.k === 'q') {
+        const t1 = now();
+        this.safeSend(this.actClock, { k: 'a', t0: data.t0, t1, t2: now() });
+        return;
+      }
+      if (data.k !== 'a') return;
+
+      const t3 = now();
+      const rtt = (t3 - data.t0) - (data.t2 - data.t1);
+      const offset = ((data.t1 - data.t0) + (data.t2 - t3)) / 2;
+      if (rtt < 0 || rtt > 4000) return;
+
+      this.clockSamples.push({ rtt, offset });
+      this.clockSamples.sort((a, b) => a.rtt - b.rtt);
+      this.clockSamples = this.clockSamples.slice(0, 6);
+      this.clockCount++;
+
+      // Смещение берём по самым «быстрым» замерам: у них меньше всего
+      // асимметрии, а значит точнее оценка.
+      const best = this.clockSamples.slice(0, 3).map(s => s.offset).sort((a, b) => a - b);
+      this.clockOffset = best[(best.length / 2) | 0] || 0;
+    }
+
+    // Время соперника → локальное время.
+    toLocal(peerTime) {
+      return peerTime - this.clockOffset;
+    }
+
+    clockReady() {
+      return this.clockCount >= 2;
+    }
+
+    /* -------------------------- пинг ---------------------------- */
+
+    async ping() {
+      if (!this.room || !this.peer) return 0;
+      try {
+        const ms = await this.room.ping(this.peer.peerId);
+        if (typeof ms === 'number' && isFinite(ms) && ms >= 0) {
+          this.rtt = ms;
+          this.lastHeard = now();
+          this.linkDown = false;
+          const arr = this.rttSamples;
+          arr.push(ms);
+          if (arr.length > 8) arr.shift();
+          if (arr.length > 2) {
+            let sum = 0;
+            for (let i = 1; i < arr.length; i++) sum += Math.abs(arr[i] - arr[i - 1]);
+            this.jitter = sum / (arr.length - 1);
+          }
+          return ms;
+        }
+      } catch (err) {
+        /* пир уже ушёл — heartbeat разберётся */
+      }
+      return 0;
+    }
+
+    // Адаптивный буфер интерполяции: чем больше RTT и джиттер, тем глубже
+    // смотрим в прошлое. 88 мс — нижняя граница для 20 Гц снапшотов.
+    interpDelay() {
+      const rttPart = Math.min(420, Math.max(0, this.rtt)) * 0.22;
+      const jitterPart = Math.min(120, this.jitter) * 1.3;
+      return clamp(88 + rttPart + jitterPart, 88, 280);
+    }
+
+    /* --------------------- циклы и восстановление ---------------- */
+
+    startLoops() {
+      this.stopLoops();
+      this.timers.heartbeat = setInterval(() => this.heartbeatTick(), 1000);
+      this.timers.sync = setInterval(() => {
+        if (!this.peer) return;
+        this.sendClockQuery();
+        this.ping();
+      }, 2000);
+      this.timers.resend = setInterval(() => this.resendPending(), 500);
+    }
+
+    stopLoops() {
+      for (const k of Object.keys(this.timers)) {
+        if (this.timers[k]) clearInterval(this.timers[k]);
+        this.timers[k] = null;
+      }
+      if (this.ackTimer) {
+        clearTimeout(this.ackTimer);
+        this.ackTimer = null;
+      }
+      if (this.reconnectTimer) {
+        clearTimeout(this.reconnectTimer);
+        this.reconnectTimer = null;
+      }
+    }
+
+    heartbeatTick() {
+      if (!this.peer || this.linkDown || this.intentionalLeave) return;
+      if (now() - this.lastHeard > 5000) {
+        this.linkDown = true;
+        this.beginRecovery('timeout');
+      }
+    }
+
+    beginRecovery(reason) {
+      if (this.intentionalLeave || !this.joinRoomFn || !this.roomCode) return;
+      if (this.recovering) return;
+      this.recovering = true;
+      this.reconnectDeadline = now() + 10000;
+      this.setStatus('reconnecting');
+      if (this.handlers.lost) this.handlers.lost(reason);
+      this.attemptReconnect();
+    }
+
+    async attemptReconnect() {
+      if (!this.recovering || this.intentionalLeave) return;
+      if (now() > this.reconnectDeadline) {
+        this.recovering = false;
+        this.setStatus('offline');
+        // Важно закрыть последнюю попытку: иначе MQTT-клиент будет
+        // бесконечно переподключаться к публичным брокерам и сыпать
+        // ошибками в консоль.
+        const dead = this.room;
+        this.room = null;
+        this.peer = null;
+        this.stopLoops();
+        if (dead) {
+          try {
+            await dead.leave();
+          } catch (err) {
+            /* ignore */
+          }
+        }
+        if (this.handlers.failed) this.handlers.failed();
+        return;
+      }
+
+      const old = this.room;
+      this.room = null;
+      if (old) {
+        try {
+          await old.leave();
+        } catch (err) {
+          /* ignore */
+        }
+      }
+      this.peer = null;
+      this.lastSeqSeen = -1;
+      this.peerSamples.length = 0;
+      this.helloDone = false;
+
+      try {
+        this.room = this.joinRoomFn(this.config, this.roomCode);
+        this.bindRoom();
+        await this.room.getSelf();
+      } catch (err) {
+        /* следующая попытка */
+      }
+
+      this.reconnectTimer = setTimeout(() => this.attemptReconnect(), 3000);
+    }
+
+    extendRecovery(ms) {
+      this.reconnectDeadline = now() + (ms || 10000);
+      if (!this.recovering) {
+        this.recovering = true;
+        this.attemptReconnect();
+      }
+    }
+
+    async leave(silent) {
+      this.stopLoops();
+      this.intentionalLeave = !silent;
+      this.peer = null;
+      this.linkDown = false;
+      this.recovering = false;
+      const room = this.room;
+      this.room = null;
+      if (room) {
+        try {
+          await room.leave();
+        } catch (err) {
+          /* ignore */
+        }
+      }
+      this.setStatus('idle');
+    }
+
+    safeSend(action, data, options) {
+      if (!action) return;
+      try {
+        const p = action.send(data, options);
+        if (p && typeof p.catch === 'function') p.catch(() => {});
+      } catch (err) {
+        /* соединение уже закрыто */
+      }
+    }
+  }
+
+  /* ================= публичное «облако» (MQTT) ===================
+     Отдельный MQTT-клиент к публичному брокеру. Retained-топики дают
+     то, чего не может WebRTC-меш: список открытых комнат и глобальные
+     рекорды видны сразу после подписки, даже если авторы уже офлайн.
+
+     ВАЖНО: канал публичный. Любой может опубликовать свой результат,
+     поэтому это дружеский рейтинг без античита, а не турнирная таблица. */
+
+  const CLOUD_PREFIX = 'parrotflap/p2p/v1';
+  const CLOUD_BROKER = 'wss://broker.emqx.io:8084/mqtt';
+
+  class CloudService {
+    constructor(game) {
+      this.game = game;
+      this.connectFn = null;
+      this.client = null;
+      this.state = 'off'; // off | connecting | on
+      this.ready = false;
+      this.rooms = new Map();
+      this.scores = new Map();
+      this.myRoom = null;
+      this.roomTimer = null;
+      this.pruneTimer = null;
+      this.listeners = [];
+      this.pid = this.loadPid();
+      this.lastScorePublish = 0;
+    }
+
+    loadPid() {
+      let pid = '';
+      try {
+        pid = localStorage.getItem('parrotflap.pid') || '';
+      } catch (err) {
+        pid = '';
+      }
+      if (!/^[a-z0-9]{6,24}$/.test(pid)) {
+        pid = 'p' + Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-4);
+        try {
+          localStorage.setItem('parrotflap.pid', pid);
+        } catch (err) {
+          /* ignore */
+        }
+      }
+      return pid;
+    }
+
+    init(connectFn) {
+      this.connectFn = typeof connectFn === 'function' ? connectFn : null;
+      if (!this.connectFn) {
+        this.state = 'off';
+        this.emit();
+        return;
+      }
+      this.connect();
+      this.pruneTimer = setInterval(() => this.prune(), 4000);
+    }
+
+    connect() {
+      if (!this.connectFn) return;
+      this.state = 'connecting';
+      this.emit();
+      try {
+        this.client = this.connectFn(CLOUD_BROKER, {
+          clientId: 'pf-' + this.pid + '-' + Math.random().toString(16).slice(2, 7),
+          clean: true,
+          keepalive: 30,
+          reconnectPeriod: 5000,
+          connectTimeout: 9000
+        });
+      } catch (err) {
+        this.state = 'off';
+        this.emit();
+        return;
+      }
+
+      const c = this.client;
+      c.on('connect', () => {
+        this.ready = true;
+        this.state = 'on';
+        try {
+          c.subscribe(CLOUD_PREFIX + '/rooms/+', { qos: 0 });
+          c.subscribe(CLOUD_PREFIX + '/scores/+', { qos: 0 });
+        } catch (err) {
+          /* ignore */
+        }
+        if (this.myRoom) this.publishRoom();
+        this.publishScore(true);
+        this.emit();
+      });
+      c.on('message', (topic, payload) => {
+        try {
+          this.onMessage(String(topic), payload ? payload.toString() : '');
+        } catch (err) {
+          /* ignore */
+        }
+      });
+      c.on('close', () => {
+        this.ready = false;
+        this.state = this.state === 'off' ? 'off' : 'connecting';
+        this.emit();
+      });
+      c.on('offline', () => {
+        this.ready = false;
+        this.state = 'connecting';
+        this.emit();
+      });
+      c.on('error', () => {});
+    }
+
+    onMessage(topic, text) {
+      const parts = topic.split('/');
+      if (parts.length < 5) return;
+      const kind = parts[3];
+      const id = parts[4];
+      if (!id) return;
+
+      if (!text) {
+        if (kind === 'rooms' && this.rooms.delete(id)) this.emit();
+        return;
+      }
+
+      let d;
+      try {
+        d = JSON.parse(text);
+      } catch (err) {
+        return;
+      }
+      if (!d || typeof d !== 'object') return;
+
+      if (kind === 'rooms') {
+        if (d.c !== id) return;
+        const ts = Number(d.t) || 0;
+        if (!ts) return;
+        this.rooms.set(id, {
+          code: id,
+          name: String(d.n || 'Игрок').slice(0, 16),
+          mode: String(d.m || 'last'),
+          ts,
+          open: d.o !== 0
+        });
+        this.emit();
+      } else if (kind === 'scores') {
+        if (d.i !== id) return;
+        this.scores.set(id, {
+          id,
+          name: String(d.n || 'Попугай').slice(0, 16),
+          score: Math.max(0, Math.min(999999, Number(d.s) || 0)),
+          wins: Math.max(0, Math.min(99999, Number(d.w) || 0)),
+          at: Number(d.a) || 0,
+          species: SPECIES[d.sp] ? d.sp : 'ara'
+        });
+        this.emit();
+      }
+    }
+
+    prune() {
+      const t = now();
+      let changed = false;
+      for (const [code, room] of this.rooms) {
+        if (t - room.ts > 26000) {
+          this.rooms.delete(code);
+          changed = true;
+        }
+      }
+      if (changed) this.emit();
+    }
+
+    emit() {
+      for (const fn of this.listeners) {
+        try {
+          fn(this);
+        } catch (err) {
+          /* ignore */
+        }
+      }
+    }
+
+    onChange(fn) {
+      this.listeners.push(fn);
+    }
+
+    roomList() {
+      const t = now();
+      const mine = this.myRoom ? this.myRoom.code : '';
+      return Array.from(this.rooms.values())
+        .filter(r => r.open && t - r.ts < 26000 && r.code !== mine)
+        .sort((a, b) => b.ts - a.ts)
+        .slice(0, 8);
+    }
+
+    announceRoom(info) {
+      this.myRoom = {
+        code: info.code,
+        name: info.name || 'Хост',
+        mode: info.mode || 'last'
+      };
+      this.publishRoom();
+      if (this.roomTimer) clearInterval(this.roomTimer);
+      this.roomTimer = setInterval(() => this.publishRoom(), 5000);
+    }
+
+    publishRoom() {
+      if (!this.myRoom) return;
+      const ts = now();
+      this.rooms.set(this.myRoom.code, {
+        code: this.myRoom.code,
+        name: this.myRoom.name,
+        mode: this.myRoom.mode,
+        ts,
+        open: true
+      });
+      if (this.ready && this.client) {
+        try {
+          this.client.publish(
+            CLOUD_PREFIX + '/rooms/' + this.myRoom.code,
+            JSON.stringify({ c: this.myRoom.code, n: this.myRoom.name, m: this.myRoom.mode, t: ts, o: 1 }),
+            { qos: 0, retain: true }
+          );
+        } catch (err) {
+          /* ignore */
+        }
+      }
+      this.emit();
+    }
+
+    clearRoom() {
+      if (this.myRoom) {
+        const code = this.myRoom.code;
+        if (this.ready && this.client) {
+          try {
+            this.client.publish(CLOUD_PREFIX + '/rooms/' + code, '', { qos: 0, retain: true });
+          } catch (err) {
+            /* ignore */
+          }
+        }
+        this.rooms.delete(code);
+      }
+      this.myRoom = null;
+      if (this.roomTimer) clearInterval(this.roomTimer);
+      this.roomTimer = null;
+      this.emit();
+    }
+
+    publishScore(force) {
+      const lb = this.game.lb;
+      const entry = {
+        i: this.pid,
+        n: this.game.settings.name || 'Попугай',
+        s: lb.soloBest,
+        w: lb.data.session.wins,
+        a: now(),
+        sp: this.game.settings.species
+      };
+      this.scores.set(this.pid, {
+        id: this.pid,
+        name: entry.n,
+        score: entry.s,
+        wins: entry.w,
+        at: entry.a,
+        species: entry.sp
+      });
+      const t = now();
+      if (!force && t - this.lastScorePublish < 1200) {
+        this.emit();
+        return;
+      }
+      this.lastScorePublish = t;
+      if (this.ready && this.client) {
+        try {
+          this.client.publish(CLOUD_PREFIX + '/scores/' + this.pid, JSON.stringify(entry), { qos: 0, retain: true });
+        } catch (err) {
+          /* ignore */
+        }
+      }
+      this.emit();
+    }
+
+    allScores() {
+      return Array.from(this.scores.values());
+    }
+
+    topScores(n = 10) {
+      return this.allScores()
+        .filter(e => e.score > 0)
+        .sort((a, b) => b.score - a.score || b.wins - a.wins)
+        .slice(0, n);
+    }
+
+    topWins(n = 10) {
+      return this.allScores()
+        .filter(e => e.wins > 0)
+        .sort((a, b) => b.wins - a.wins || b.score - a.score)
+        .slice(0, n);
+    }
+  }
+
+  /* ============================ интерфейс ======================== */
+
+  class UIManager {
+    constructor(game) {
+      this.game = game;
+      this.screens = {};
+      $$('.screen').forEach(el => {
+        if (el.dataset.screen) this.screens[el.dataset.screen] = el;
+      });
+
+      this.el = {
+        hud: $('#hud'),
+        scoreMe: $('#hud-score-me'),
+        scoreOpp: $('#hud-score-opp'),
+        oppName: $('#hud-opp-name'),
+        roundLabel: $('#hud-round-label'),
+        series: $('#hud-series'),
+        ping: $('#hud-ping'),
+        buffer: $('#hud-buffer'),
+        rollback: $('#hud-rollback'),
+        hint: $('#hud-hint'),
+        net: $('#hud-net'),
+        countdown: $('#countdown'),
+        countdownNum: $('#countdown-num'),
+        countdownSub: $('#countdown-sub'),
+        banner: $('#banner'),
+        toast: $('#toast'),
+        netStatus: $('#net-status'),
+        lobbyWait: $('#lobby-wait'),
+        lobbyCode: $('#lobby-code'),
+        lobbyStatus: $('#lobby-status'),
+        lobbyPeer: $('#lobby-peer'),
+        lobbyPeerName: $('#lobby-peer-name'),
+        btnStart: $('#btn-start'),
+        roundKicker: $('#round-kicker'),
+        roundTitle: $('#round-title'),
+        roundSub: $('#round-sub'),
+        roundScoreMe: $('#round-score-me'),
+        roundScoreOpp: $('#round-score-opp'),
+        roundOppLabel: $('#round-opp-label'),
+        seriesTrack: $('#series-track'),
+        rematchStatus: $('#rematch-status'),
+        btnRematch: $('#btn-rematch'),
+        matchTitle: $('#match-title'),
+        matchSub: $('#match-sub'),
+        matchScore: $('#match-score'),
+        discTitle: $('#disc-title'),
+        discSub: $('#disc-sub'),
+        discTimer: $('#disc-timer'),
+        lbContent: $('#lb-content'),
+        lbTabs: $('#lb-tabs'),
+        lbConfirm: $('#lb-confirm'),
+        sessionStats: $('#session-stats'),
+        roomList: $('#room-list'),
+        setTheme: $('#set-theme'),
+        setSound: $('#set-sound'),
+        setSpecies: $('#set-species'),
+        setName: $('#set-name')
+      };
+
+      this.current = 'menu';
+      this.bannerTimer = null;
+      this.toastTimer = null;
+      this.lastPing = -1;
+    }
+
+    show(name) {
+      for (const key of Object.keys(this.screens)) {
+        this.screens[key].hidden = key !== name;
+      }
+      this.current = name || '';
+      if (name && this.screens[name]) this.screens[name].scrollTop = 0;
+    }
+
+    showScreen(name) {
+      this.show(name);
+    }
+
+    /* --------------------------- HUD --------------------------- */
+
+    showHud(visible) {
+      this.el.hud.hidden = !visible;
+    }
+
+    updateHud() {
+      const g = this.game;
+      const me = g.me;
+      if (!me) return;
+
+      this.el.scoreMe.textContent = me.score;
+      this.el.scoreOpp.textContent = g.mode === 'solo'
+        ? g.lb.soloBest
+        : (g.peerVisScore | 0);
+
+      if (g.mode === 'solo') {
+        this.el.oppName.textContent = 'Рекорд';
+        this.el.roundLabel.textContent = 'Тренировка';
+        this.el.series.textContent = '—';
+      } else {
+        this.el.oppName.textContent = (g.net.peer && g.net.peer.name) || 'Соперник';
+        this.el.roundLabel.textContent = 'Раунд ' + (g.round || 1);
+        this.el.series.textContent = g.series.me + ' : ' + g.series.peer;
+      }
+
+      const ping = g.net.getPing();
+      if (!g.net.peer) {
+        this.el.ping.textContent = '— ms';
+        this.el.ping.classList.remove('good', 'bad');
+      } else {
+        const shown = Math.round(ping);
+        this.el.ping.textContent = shown + ' ms';
+        this.el.ping.classList.toggle('good', shown > 0 && shown < 90);
+        this.el.ping.classList.toggle('bad', shown >= 180);
+        this.el.buffer.textContent = 'буфер ' + Math.round(g.net.interpDelay()) + ' мс';
+      }
+
+      this.el.rollback.textContent = 'RB ' + g.rollbackCount;
+      this.el.rollback.classList.toggle('on', g.rollbackFlash > 0);
+      this.el.net.hidden = g.mode === 'solo';
+    }
+
+    bump(side) {
+      const el = side === 'me' ? this.el.scoreMe : this.el.scoreOpp;
+      if (!el) return;
+      el.classList.remove('bump');
+      void el.offsetWidth;
+      el.classList.add('bump');
+    }
+
+    showHint(text) {
+      if (!this.el.hint) return;
+      this.el.hint.textContent = text;
+      this.el.hint.style.animation = 'none';
+      void this.el.hint.offsetWidth;
+      this.el.hint.style.animation = '';
+    }
+
+    /* ------------------------ отсчёт --------------------------- */
+
+    setCountdown(value, sub) {
+      this.el.countdown.hidden = false;
+      if (this.el.countdownNum.textContent !== String(value)) {
+        this.el.countdownNum.textContent = value;
+        this.el.countdownNum.style.animation = 'none';
+        void this.el.countdownNum.offsetWidth;
+        this.el.countdownNum.style.animation = '';
+      }
+      if (sub) this.el.countdownSub.textContent = sub;
+    }
+
+    hideCountdown() {
+      this.el.countdown.hidden = true;
+    }
+
+    showBanner(text, ms = 1400) {
+      this.el.banner.textContent = text;
+      this.el.banner.hidden = false;
+      if (this.bannerTimer) clearTimeout(this.bannerTimer);
+      this.bannerTimer = setTimeout(() => {
+        this.el.banner.hidden = true;
+      }, ms);
+    }
+
+    hideBanner() {
+      if (this.bannerTimer) clearTimeout(this.bannerTimer);
+      this.bannerTimer = null;
+      this.el.banner.hidden = true;
+    }
+
+    toast(text, ms = 2600) {
+      this.el.toast.textContent = text;
+      this.el.toast.classList.add('show');
+      if (this.toastTimer) clearTimeout(this.toastTimer);
+      this.toastTimer = setTimeout(() => this.el.toast.classList.remove('show'), ms);
+    }
+
+    /* ------------------- меню и лобби -------------------------- */
+
+    setNetStatus(text, cls) {
+      this.el.netStatus.textContent = text;
+      this.el.netStatus.className = 'net-status' + (cls ? ' ' + cls : '');
+    }
+
+    showLobbyWaiting(code) {
+      this.el.lobbyWait.hidden = false;
+      this.el.lobbyCode.textContent = code;
+    }
+
+    hideLobbyWaiting() {
+      this.el.lobbyWait.hidden = true;
+      this.el.lobbyPeer.hidden = true;
+    }
+
+    setLobbyStatus(text, cls) {
+      this.el.lobbyStatus.textContent = text;
+      this.el.lobbyStatus.className = 'status-line' + (cls ? ' ' + cls : '');
+    }
+
+    showLobbyPeer(peer, canStart) {
+      this.el.lobbyPeer.hidden = false;
+      this.el.lobbyPeerName.textContent = (peer && peer.name) || 'Соперник';
+      this.el.btnStart.hidden = !canStart;
+    }
+
+    hideLobbyPeer() {
+      this.el.lobbyPeer.hidden = true;
+      this.el.btnStart.hidden = true;
+    }
+
+    renderRooms(list, state) {
+      const box = this.el.roomList;
+      if (!box) return;
+      box.textContent = '';
+
+      if (!list || !list.length) {
+        const d = document.createElement('div');
+        d.className = 'rooms-empty';
+        if (state === 'on') d.textContent = 'Открытых комнат нет. Создай свою — её увидят все.';
+        else if (state === 'connecting') d.textContent = 'Подключаюсь к списку комнат…';
+        else d.textContent = 'Список комнат недоступен. Можно войти по коду вручную.';
+        box.appendChild(d);
+        return;
+      }
+
+      const t = Date.now();
+      for (const r of list) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'room-row';
+        btn.dataset.room = r.code;
+
+        const left = document.createElement('span');
+        const code = document.createElement('strong');
+        code.textContent = r.code;
+        const mode = document.createElement('small');
+        mode.textContent = '  ' + (MODE_NAMES[r.mode] || 'Дуэль');
+        left.appendChild(code);
+        left.appendChild(mode);
+
+        const meta = document.createElement('span');
+        meta.className = 'room-meta';
+        const age = Math.max(0, Math.round((t - r.ts) / 1000));
+        meta.textContent = (r.name || 'Хост') + ' · ' + (age < 3 ? 'сейчас' : age + ' с');
+
+        btn.appendChild(left);
+        btn.appendChild(meta);
+        box.appendChild(btn);
+      }
+    }
+
+    /* --------------------- экран раунда ------------------------ */
+
+    showRound(cfg) {
+      this.el.roundKicker.textContent = cfg.kicker || '';
+      this.el.roundTitle.textContent = cfg.title || '';
+      this.el.roundTitle.className = cfg.tone || '';
+      this.el.roundSub.textContent = cfg.sub || '';
+      this.el.roundScoreMe.textContent = cfg.me != null ? cfg.me : 0;
+      this.el.roundScoreOpp.textContent = cfg.opp != null ? cfg.opp : 0;
+      this.el.roundOppLabel.textContent = cfg.oppLabel || 'Соперник';
+      this.el.btnRematch.textContent = cfg.rematchLabel || 'Реванш';
+      this.el.btnRematch.disabled = false;
+      this.el.rematchStatus.textContent = cfg.status || '';
+      this.el.rematchStatus.className = 'status-line';
+      this.el.rematchStatus.style.display = cfg.status ? '' : 'none';
+      this.el.seriesTrack.textContent = '';
+
+      if (cfg.pips) {
+        for (const p of cfg.pips) {
+          const d = document.createElement('span');
+          d.className = 'series-pip ' + p;
+          this.el.seriesTrack.appendChild(d);
+        }
+      }
+      this.show('round');
+    }
+
+    setRematchStatus(text, cls) {
+      this.el.rematchStatus.style.display = '';
+      this.el.rematchStatus.textContent = text;
+      this.el.rematchStatus.className = 'status-line' + (cls ? ' ' + cls : '');
+    }
+
+    setRematchDisabled(disabled, label) {
+      this.el.btnRematch.disabled = !!disabled;
+      if (label) this.el.btnRematch.textContent = label;
+    }
+
+    showMatch(cfg) {
+      this.el.matchTitle.textContent = cfg.title;
+      this.el.matchTitle.className = cfg.tone || '';
+      this.el.matchSub.textContent = cfg.sub || '';
+      this.el.matchScore.textContent = cfg.score;
+      this.show('match');
+    }
+
+    showDisconnect(cfg) {
+      this.el.discTitle.textContent = cfg.title || 'Соперник отключился';
+      this.el.discSub.textContent = cfg.sub || '';
+      this.el.discTimer.textContent = cfg.timer != null ? cfg.timer : '10';
+      this.el.discTimer.parentElement.style.display = cfg.timer != null ? '' : 'none';
+      this.show('disconnect');
+    }
+
+    /* ---------------------- лидерборд -------------------------- */
+
+    setLeaderboardTab(tab) {
+      const lb = this.game.lb;
+      lb.tab = tab;
+      $$('.tab', this.el.lbTabs).forEach(btn => {
+        btn.classList.toggle('is-active', btn.dataset.tab === tab);
+      });
+      this.renderLeaderboard();
+    }
+
+    renderLeaderboard() {
+      const lb = this.game.lb;
+      const content = this.el.lbContent;
+      content.textContent = '';
+
+      if (lb.tab === 'solo') {
+        const list = lb.topSolo(10);
+        if (!list.length) {
+          content.appendChild(this.emptyBlock('Пока пусто. Сыграй тренировку — рекорд появится здесь.'));
+        } else {
+          const ul = document.createElement('ul');
+          ul.className = 'lb-list';
+          list.forEach((e, i) => {
+            ul.appendChild(this.lbRow(
+              i + 1,
+              e.score + ' очков',
+              formatDate(e.at) + ' · ' + (SPECIES_NAMES[e.species] || 'Ара'),
+              '★',
+              e.id
+            ));
+          });
+          content.appendChild(ul);
+        }
+      } else if (lb.tab === 'duels') {
+        const list = lb.topDuels(10);
+        if (!list.length) {
+          content.appendChild(this.emptyBlock('Дуэлей ещё не было. Создай комнату и позови друга.'));
+        } else {
+          const ul = document.createElement('ul');
+          ul.className = 'lb-list';
+          list.forEach((e, i) => {
+            const res = e.draw ? 'ничья' : e.win ? 'победа' : 'поражение';
+            ul.appendChild(this.lbRow(
+              i + 1,
+              e.myScore + ' : ' + e.oppScore + ' · ' + res,
+              MODE_NAMES[e.mode] || 'Дуэль',
+              e.win ? 'W' : e.draw ? 'D' : 'L',
+              e.id
+            ));
+          });
+          content.appendChild(ul);
+        }
+      } else if (lb.tab === 'global') {
+        const cloud = this.game.cloud;
+        const status = document.createElement('div');
+        status.className = 'global-status' + (cloud.state === 'on' ? '' : ' bad');
+        if (cloud.state === 'on') {
+          const active = cloud.allScores().filter(e => e.score > 0 || e.wins > 0).length;
+          status.textContent = 'Публичный рейтинг подключён. Игроков в таблице: ' + active + '. Обновляется автоматически.';
+        } else if (cloud.state === 'connecting') {
+          status.textContent = 'Подключаюсь к публичному рейтингу…';
+        } else {
+          status.textContent = 'Публичный рейтинг недоступен. Локальные рекорды сохраняются.';
+        }
+        content.appendChild(status);
+
+        const boards = [
+          ['Топ по очкам', cloud.topScores(10), e => e.score + ' очков'],
+          ['Топ по победам', cloud.topWins(10), e => e.wins + ' побед']
+        ];
+        for (const [title, list, valueOf] of boards) {
+          const h = document.createElement('div');
+          h.className = 'global-section';
+          h.textContent = title;
+          content.appendChild(h);
+          if (!list.length) {
+            content.appendChild(this.emptyBlock('Пока пусто. Сыграй — и появишься в таблице.'));
+            continue;
+          }
+          const ul = document.createElement('ul');
+          ul.className = 'lb-list';
+          list.forEach((e, i) => {
+            const row = this.lbRow(
+              i + 1,
+              e.name + (e.id === cloud.pid ? ' (ты)' : ''),
+              formatDate(e.at),
+              valueOf(e),
+              e.id
+            );
+            if (e.id === cloud.pid) row.classList.add('is-me');
+            ul.appendChild(row);
+          });
+          content.appendChild(ul);
+        }
+        const note = document.createElement('p');
+        note.className = 'fineprint';
+        note.textContent = 'Публичный канал без античита: запись может отправить любой игрок.';
+        content.appendChild(note);
+      } else if (lb.tab === 'streaks') {
+        const list = lb.topStreaks(10);
+        if (!list.length) {
+          content.appendChild(this.emptyBlock('Серий побед пока нет. Выиграй два раунда подряд.'));
+        } else {
+          const ul = document.createElement('ul');
+          ul.className = 'lb-list';
+          list.forEach((e, i) => {
+            ul.appendChild(this.lbRow(
+              i + 1,
+              e.len + ' побед подряд',
+              formatDate(e.at) + ' · ' + (MODE_NAMES[e.mode] || 'Дуэль'),
+              '×' + e.len,
+              e.id
+            ));
+          });
+          content.appendChild(ul);
+        }
+      } else {
+        const list = lb.history(10);
+        if (!list.length) {
+          content.appendChild(this.emptyBlock('История матчей пока пуста.'));
+        } else {
+          const ul = document.createElement('ul');
+          ul.className = 'lb-list';
+          list.forEach((e, i) => {
+            const res = e.draw ? 'Ничья' : e.win ? 'Победа' : 'Поражение';
+            ul.appendChild(this.lbRow(
+              i + 1,
+              res + ' · ' + e.myScore + ' : ' + e.oppScore,
+              formatDate(e.at) + ' · ' + (MODE_NAMES[e.mode] || 'Дуэль'),
+              '',
+              e.id
+            ));
+          });
+          content.appendChild(ul);
+        }
+      }
+
+      const s = lb.data.session;
+      this.el.sessionStats.textContent = '';
+      const pills = [
+        ['Забегов', s.soloRuns],
+        ['Дуэлей', s.duels],
+        ['Побед', s.wins],
+        ['Лучший счёт', s.best],
+        ['Серия', s.bestStreak]
+      ];
+      for (const [label, value] of pills) {
+        const d = document.createElement('span');
+        d.className = 'stat-pill';
+        d.textContent = label + ': ';
+        const b = document.createElement('b');
+        b.textContent = value;
+        d.appendChild(b);
+        this.el.sessionStats.appendChild(d);
+      }
+    }
+
+    lbRow(rank, title, sub, value, id) {
+      const li = document.createElement('li');
+      const cls = ['lb-row'];
+      if (rank === 1) cls.push('top1');
+      if (rank === 2) cls.push('top2');
+      if (rank === 3) cls.push('top3');
+      if (id && id === this.game.lb.newId) cls.push('is-new');
+      li.className = cls.join(' ');
+
+      const r = document.createElement('span');
+      r.className = 'lb-rank';
+      r.textContent = '#' + rank;
+
+      const main = document.createElement('span');
+      main.className = 'lb-main';
+      const b = document.createElement('b');
+      b.textContent = title;
+      const small = document.createElement('small');
+      small.textContent = sub || '';
+      main.appendChild(b);
+      if (sub) main.appendChild(small);
+
+      const val = document.createElement('span');
+      val.className = 'lb-value';
+      val.textContent = value || '';
+
+      li.appendChild(r);
+      li.appendChild(main);
+      li.appendChild(val);
+      return li;
+    }
+
+    emptyBlock(text) {
+      const d = document.createElement('div');
+      d.className = 'lb-empty';
+      d.textContent = text;
+      return d;
+    }
+
+    showClearConfirm(visible) {
+      this.el.lbConfirm.hidden = !visible;
+    }
+
+    /* ---------------------- настройки -------------------------- */
+
+    syncSettings() {
+      const s = this.game.settings;
+      $$('#set-theme button').forEach(b => {
+        b.classList.toggle('is-active', b.dataset.themeValue === s.theme);
+      });
+      $$('#set-sound button').forEach(b => {
+        b.classList.toggle('is-active', (b.dataset.soundValue === 'off') === !!s.muted);
+      });
+      $$('#set-species button').forEach(b => {
+        b.classList.toggle('is-active', b.dataset.species === s.species);
+      });
+      this.el.setName.value = s.name || '';
+    }
+  }
+
+  /* =========================== игра ============================== */
+
+  const STATE = {
+    MENU: 'menu',
+    LOBBY: 'lobby',
+    COUNTDOWN: 'countdown',
+    PLAY: 'play',
+    ROUND: 'round',
+    MATCH: 'match',
+    DISCONNECT: 'disconnect'
+  };
+
+  class Game {
+    constructor() {
+      this.canvas = $('#game');
+      this.ctx = this.canvas.getContext('2d', { alpha: false });
+      this.settings = Object.assign({}, DEFAULT_SETTINGS, loadJSON(SETTINGS_KEY, {}));
+
+      this.audio = new AudioManager(this.settings);
+      this.lb = new Leaderboard();
+      this.net = new NetworkManager();
+      this.cloud = new CloudService(this);
+      this.net.gameName = this.settings.name || 'Попугай';
+      this.net.gameSpecies = this.settings.species;
+      this.ui = new UIManager(this);
+
+      this.particles = new Particles(this.settings.effects === false ? 0 : 240);
+      this.history = new SimHistory(760);
+
+      this.state = STATE.MENU;
+      this.mode = 'solo';
+      this.netMode = 'last';
+      this.seriesTarget = 1;
+      this.seriesNeed = 1;
+      this.series = { me: 0, peer: 0, draws: 0 };
+      this.seriesId = '';
+      this.round = 0;
+      this.isHost = true;
+      this.wantNewMatch = false;
+
+      this.me = new Parrot(this.settings.species);
+      this.pipeField = new PipeField(hashString('menu'));
+      this.peerVis = { y: 300, d: 0, alive: 1, rot: 0, wing: 0 };
+      this.peerVisScore = 0;
+      this.peerAliveVisual = true;
+
+      this.myDeath = null;
+      this.peerDeath = null;
+      this.resolveAt = 0;
+      this.roundApplied = false;
+      this.readyMe = false;
+      this.readyPeer = false;
+
+      this.tick = 0;
+      this.acc = 0;
+      this.elapsed = 0;
+      this.time = 0;
+      this.menuScroll = 0;
+      this.lastFrame = 0;
+      this.hudAcc = 0;
+
+      this.roundStartMs = 0;
+      this.dayFactor = 0;
+      this.targetNight = 0;
+      this.shake = 0;
+      this.flash = 0;
+
+      this.rollbackCount = 0;
+      this.rollbackFlash = 0;
+      this.disconnectTicker = null;
+      this.discLeft = 0;
+      this.scale = 1;
+      this.dpr = 1;
+
+      this.logoPhase = 0;
+      this.lastHudPing = 0;
+      this.frameBound = ts => this.frame(ts);
+      this.raf = 0;
+
+      this.stars = [];
+      this.makeStars();
+    }
+
+    /* ------------------------- запуск -------------------------- */
+
+    boot(joinRoom, source, mqttConnect) {
+      this.net.attach(joinRoom, source);
+      this.net.onStatus(s => this.onNetStatus(s));
+      this.net.onPeerJoin(p => this.onPeerJoined(p));
+      this.net.onPeerHello(p => this.onPeerHello(p));
+      this.net.onPeerState(s => this.onPeerStatePacket(s));
+      this.net.onPeerEvent(ev => this.onPeerEvent(ev));
+      this.net.onPeerLost(r => this.onPeerLost(r));
+      this.net.onPeerRestored(() => this.onPeerRestored());
+      this.net.onReconnectFailed(() => this.onReconnectFailed());
+      this.net.handlers.toast = t => this.ui.toast(t);
+
+      this.cloud.init(mqttConnect);
+      this.cloud.onChange(() => this.onCloudChange());
+
+      this.applyTheme();
+      this.ui.syncSettings();
+      this.ui.show('menu');
+      this.bindUI();
+      this.resize();
+
+      if (this.net.available) {
+        this.ui.setNetStatus('Сетевой модуль готов — играй по коду комнаты', 'ok');
+      } else {
+        this.ui.setNetStatus('Сеть недоступна: CDN не загрузился. Доступна тренировка.', 'bad');
+      }
+
+      this.drawLogo();
+      this.lastFrame = performance.now();
+      this.raf = requestAnimationFrame(this.frameBound);
+
+      const unlock = () => {
+        this.audio.ensure();
+        this.audio.startMusic();
+        window.removeEventListener('pointerdown', unlock);
+        window.removeEventListener('keydown', unlock);
+      };
+      window.addEventListener('pointerdown', unlock, { passive: true });
+      window.addEventListener('keydown', unlock);
+    }
+
+    /* ----------------------- привязки UI ----------------------- */
+
+    bindUI() {
+      const on = (sel, ev, fn) => {
+        const el = $(sel);
+        if (el) el.addEventListener(ev, fn);
+      };
+
+      on('#btn-solo', 'click', () => this.startSolo());
+      on('#btn-online', 'click', () => this.openLobby());
+      on('#btn-leaderboard', 'click', () => this.openLeaderboard());
+      on('#btn-settings', 'click', () => this.openSettings());
+      on('#btn-help', 'click', () => {
+        this.audio.ensure();
+        this.ui.show('help');
+      });
+      on('#btn-help-back', 'click', () => this.ui.show('menu'));
+      on('#btn-settings-back', 'click', () => {
+        this.saveSettings();
+        this.ui.show('menu');
+      });
+
+      on('#btn-lobby-back', 'click', () => this.quitToMenu());
+      on('#btn-random', 'click', () => {
+        const input = $('#room-code');
+        input.value = NetworkManager.randomCode(6);
+        this.audio.tone(600, 0.06, 'triangle', 0.08);
+      });
+      on('#btn-create', 'click', () => {
+        const code = NetworkManager.randomCode(6);
+        $('#room-code').value = code;
+        this.doJoin(code);
+      });
+      on('#btn-join', 'click', () => {
+        const code = NetworkManager.normalizeCode($('#room-code').value);
+        if (code.length < 4) {
+          this.ui.toast('Код комнаты — минимум 4 символа');
+          return;
+        }
+        this.doJoin(code);
+      });
+      const input = $('#room-code');
+      if (input) {
+        input.addEventListener('input', () => {
+          input.value = NetworkManager.normalizeCode(input.value);
+        });
+        input.addEventListener('keydown', e => {
+          if (e.key === 'Enter') $('#btn-join').click();
+        });
+      }
+      on('#btn-copy', 'click', () => {
+        const code = this.net.roomCode || $('#lobby-code').textContent;
+        this.copyText(code);
+      });
+      on('#btn-refresh-rooms', 'click', () => {
+        this.ui.renderRooms(this.cloud.roomList(), this.cloud.state);
+        this.ui.toast(this.cloud.state === 'on' ? 'Список комнат обновлён' : 'Список комнат недоступен');
+      });
+      const roomList = $('#room-list');
+      if (roomList) {
+        roomList.addEventListener('click', e => {
+          const row = e.target.closest('[data-room]');
+          if (!row) return;
+          const code = row.dataset.room;
+          const inputEl = $('#room-code');
+          if (inputEl) inputEl.value = code;
+          this.doJoin(code);
+        });
+      }
+      on('#btn-start', 'click', () => this.startMatch());
+
+      on('#btn-quit', 'click', () => this.quitToMenu());
+      on('#btn-rematch', 'click', () => this.rematch());
+      on('#btn-round-menu', 'click', () => this.quitToMenu());
+      on('#btn-match-again', 'click', () => this.newMatch());
+      on('#btn-match-menu', 'click', () => this.quitToMenu());
+      on('#btn-disc-wait', 'click', () => {
+        this.net.extendRecovery(10000);
+        this.discLeft = 10;
+        this.startDisconnectTicker();
+        this.ui.showDisconnect({
+          title: 'Восстанавливаю связь',
+          sub: 'Ждём соперника…',
+          timer: this.discLeft
+        });
+      });
+      on('#btn-disc-menu', 'click', () => this.quitToMenu());
+
+      $$('#lb-tabs .tab').forEach(btn => {
+        btn.addEventListener('click', () => this.ui.setLeaderboardTab(btn.dataset.tab));
+      });
+      on('#btn-lb-back', 'click', () => {
+        this.ui.showClearConfirm(false);
+        this.ui.show('menu');
+      });
+      on('#btn-lb-clear', 'click', () => this.ui.showClearConfirm(true));
+      on('#btn-lb-cancel', 'click', () => this.ui.showClearConfirm(false));
+      on('#btn-lb-confirm', 'click', () => {
+        this.lb.clear();
+        this.ui.showClearConfirm(false);
+        this.ui.renderLeaderboard();
+        this.ui.toast('Рекорды удалены');
+      });
+
+      $$('#set-theme button').forEach(btn => {
+        btn.addEventListener('click', () => {
+          this.settings.theme = btn.dataset.themeValue;
+          this.applyTheme();
+          this.ui.syncSettings();
+          this.saveSettings();
+        });
+      });
+      $$('#set-sound button').forEach(btn => {
+        btn.addEventListener('click', () => {
+          this.settings.muted = btn.dataset.soundValue === 'off';
+          this.audio.setMuted(this.settings.muted);
+          this.ui.syncSettings();
+          this.saveSettings();
+        });
+      });
+      $$('#set-species button').forEach(btn => {
+        btn.addEventListener('click', () => {
+          this.settings.species = btn.dataset.species;
+          this.me.species = btn.dataset.species;
+          this.net.gameSpecies = btn.dataset.species;
+          this.ui.syncSettings();
+          this.saveSettings();
+          this.cloud.publishScore();
+          this.audio.tone(700, 0.08, 'triangle', 0.07);
+        });
+      });
+      const nameInput = $('#set-name');
+      if (nameInput) {
+        nameInput.addEventListener('input', () => {
+          this.settings.name = nameInput.value.trim().slice(0, 14);
+          this.net.gameName = this.settings.name || 'Попугай';
+          this.saveSettings();
+          this.cloud.publishScore();
+        });
+      }
+
+      $('#stage').addEventListener('pointerdown', e => this.onStagePointer(e), { passive: false });
+      window.addEventListener('keydown', e => this.onKey(e));
+      window.addEventListener('resize', () => this.resize());
+      window.addEventListener('orientationchange', () => setTimeout(() => this.resize(), 120));
+      document.addEventListener('visibilitychange', () => {
+        if (!document.hidden) {
+          this.lastFrame = performance.now();
+          this.resize();
+        }
+      });
+    }
+
+    onStagePointer(e) {
+      if (e.target.closest('button, input, label, .screen, .tab')) return;
+      this.audio.ensure();
+      if (this.state === STATE.PLAY) {
+        e.preventDefault();
+        this.flap();
+      }
+    }
+
+    onKey(e) {
+      if (e.repeat) return;
+      const key = e.code;
+      if (key === 'Space' || key === 'ArrowUp' || key === 'KeyW') {
+        if (this.state === STATE.PLAY) {
+          e.preventDefault();
+          this.flap();
+        }
+      }
+      if (key === 'Escape') {
+        if (this.state === STATE.PLAY || this.state === STATE.ROUND || this.state === STATE.MATCH) {
+          this.quitToMenu();
+        }
+      }
+    }
+
+    onMenuTap() {} // зарезервировано
+
+    /* ---------------------- служебное -------------------------- */
+
+    applyTheme() {
+      document.documentElement.dataset.theme = this.settings.theme === 'light' ? 'light' : 'dark';
+      const meta = document.querySelector('meta[name="theme-color"]');
+      if (meta) meta.setAttribute('content', this.settings.theme === 'light' ? '#dff1ea' : '#07171a');
+    }
+
+    saveSettings() {
+      saveJSON(SETTINGS_KEY, this.settings);
+    }
+
+    resize() {
+      const rect = this.canvas.getBoundingClientRect();
+      const dpr = Math.min(2, window.devicePixelRatio || 1);
+      const w = Math.max(1, Math.round(rect.width * dpr));
+      const h = Math.max(1, Math.round(rect.height * dpr));
+      if (this.canvas.width !== w) this.canvas.width = w;
+      if (this.canvas.height !== h) this.canvas.height = h;
+      this.dpr = dpr;
+      this.scale = h / VH;
+      VW = Math.max(240, w / this.scale);
+      BIRD_X = Math.round(clamp(VW * 0.22, 96, 300));
+      this.birdX = BIRD_X;
+      this.makeStars();
+      this.drawLogo();
+    }
+
+    makeStars() {
+      this.stars = [];
+      const rnd = mulberry32(90210);
+      for (let i = 0; i < 90; i++) {
+        this.stars.push({
+          x: rnd() * VW,
+          y: rnd() * 430,
+          r: 0.5 + rnd() * 1.5,
+          p: rnd() * TAU
+        });
+      }
+    }
+
+    /* ------------------------- навигация ----------------------- */
+
+    openLobby() {
+      this.audio.ensure();
+      this.mode = 'online';
+      this.state = STATE.LOBBY;
+      this.ui.show('lobby');
+      this.ui.hideLobbyWaiting();
+      this.ui.hideLobbyPeer();
+      if (!this.net.available) {
+        this.ui.setLobbyStatus('Сетевой модуль не загрузился. Проверь интернет и обнови страницу.', 'bad');
+      } else {
+        this.ui.setLobbyStatus('Создай комнату или введи код соперника.');
+      }
+      const input = $('#room-code');
+      if (input) input.value = '';
+      this.ui.renderRooms(this.cloud.roomList(), this.cloud.state);
+    }
+
+    openLeaderboard() {
+      this.audio.ensure();
+      this.ui.show('leaderboard');
+      this.ui.showClearConfirm(false);
+      this.ui.setLeaderboardTab(this.lb.tab || 'solo');
+    }
+
+    openSettings() {
+      this.audio.ensure();
+      this.ui.show('settings');
+      this.ui.syncSettings();
+    }
+
+    returnToMenu() {
+      this.cloud.clearRoom();
+      if (this.lobbyTimer) {
+        clearTimeout(this.lobbyTimer);
+        this.lobbyTimer = null;
+      }
+      this.state = STATE.MENU;
+      this.mode = 'solo';
+      this.readyMe = false;
+      this.readyPeer = false;
+      this.myDeath = null;
+      this.peerDeath = null;
+      this.resolveAt = 0;
+      this.stopDisconnectTicker();
+      this.ui.showHud(false);
+      this.ui.hideCountdown();
+      this.ui.hideBanner();
+      this.ui.show('menu');
+      this.particles.reset();
+      this.me.reset(0);
+      this.pipeField = new PipeField(hashString('menu-' + (Math.random() * 1e9)));
+      this.menuScroll = 0;
+    }
+
+    quitToMenu() {
+      if (this.net.peer) this.net.sendEvent('LEAVE', {});
+      this.cloud.clearRoom();
+      this.net.leave();
+      this.returnToMenu();
+      this.ui.toast('Выход в меню');
+    }
+
+    copyText(text) {
+      const showOk = () => this.ui.toast('Код скопирован: ' + text);
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(showOk).catch(() => this.fallbackCopy(text, showOk));
+      } else {
+        this.fallbackCopy(text, showOk);
+      }
+    }
+
+    fallbackCopy(text, done) {
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand('copy');
+        document.body.removeChild(ta);
+        done();
+      } catch (err) {
+        this.ui.toast('Не удалось скопировать. Код: ' + text);
+      }
+    }
+
+    /* --------------------------- лобби ------------------------- */
+
+    async doJoin(code) {
+      if (!this.net.available) {
+        this.ui.toast('Сеть недоступна. Открой игру по HTTPS.');
+        return;
+      }
+      this.mode = 'online';
+      const checked = $('input[name="netmode"]:checked');
+      this.netMode = checked ? checked.value : 'last';
+      this.seriesTarget = MODE_TARGETS[this.netMode] || 1;
+      this.seriesNeed = Math.max(1, Math.ceil(this.seriesTarget / 2));
+
+      this.ui.showLobbyWaiting(code);
+      this.ui.hideLobbyPeer();
+      this.ui.setLobbyStatus('Подключаюсь к сигнальной сети…');
+
+      try {
+        await this.net.connect(code);
+        this.ui.setLobbyStatus('Комната ' + code + '. Ждём соперника…', 'ok');
+        // Комната появляется в общем списке, пока в ней нет соперника.
+        this.cloud.announceRoom({
+          code,
+          name: this.settings.name || 'Хост',
+          mode: this.netMode
+        });
+        if (this.lobbyTimer) clearTimeout(this.lobbyTimer);
+        this.lobbyTimer = setTimeout(() => {
+          if (this.state === STATE.LOBBY && !this.net.peer) {
+            this.ui.setLobbyStatus('Пока никто не подключился. Проверь код или зайди в комнату из списка выше.', 'bad');
+          }
+        }, 12000);
+      } catch (err) {
+        this.ui.setLobbyStatus('Ошибка подключения: ' + (err && err.message ? err.message : 'неизвестно'), 'bad');
+        this.cloud.clearRoom();
+      }
+    }
+
+    startMatch() {
+      if (!this.net.peer) return;
+      if (!this.net.isHost()) return;
+      this.seriesId = now().toString(36) + '-' + Math.random().toString(36).slice(2, 6);
+      this.series = { me: 0, peer: 0, draws: 0 };
+      this.seriesTarget = MODE_TARGETS[this.netMode] || 1;
+      this.seriesNeed = Math.max(1, Math.ceil(this.seriesTarget / 2));
+      this.round = 0;
+      this.wantNewMatch = false;
+      this.startOnlineRound(1, true);
+    }
+
+    startOnlineRound(n, resetSeries) {
+      if (!this.net.peer) return;
+      if (resetSeries) this.series = { me: 0, peer: 0, draws: 0 };
+
+      const seed = hashString(this.net.roomCode + '|' + this.seriesId + '|' + n) >>> 0;
+      const startAt = now() + 3000;
+      const offsets = this.netMode === 'sync' ? { host: 0, guest: 78 } : { host: 0, guest: 0 };
+      const payload = {
+        round: n,
+        seed,
+        mode: this.netMode,
+        startAt,
+        seriesTarget: this.seriesTarget,
+        offsets,
+        resetSeries: !!resetSeries
+      };
+      this.net.sendEvent('START', payload);
+      this.beginRound(payload, true);
+    }
+
+    beginRound(payload, hostSide) {
+      this.mode = 'online';
+      this.round = payload.round | 0 || 1;
+      this.netMode = payload.mode || this.netMode;
+      this.seriesTarget = payload.seriesTarget || MODE_TARGETS[this.netMode] || 1;
+      this.seriesNeed = Math.max(1, Math.ceil(this.seriesTarget / 2));
+      if (payload.resetSeries) this.series = { me: 0, peer: 0, draws: 0 };
+
+      this.pipeField = new PipeField(payload.seed >>> 0);
+      this.me.species = this.settings.species;
+      const offs = payload.offsets || { host: 0, guest: 0 };
+      this.me.reset(hostSide ? offs.host || 0 : offs.guest || 0);
+
+      this.peerVis = {
+        y: 300,
+        d: hostSide ? offs.guest || 0 : offs.host || 0,
+        alive: 1,
+        rot: 0,
+        wing: 0
+      };
+      this.peerVisScore = 0;
+      this.peerAliveVisual = true;
+      this.lastPeerScore = 0;
+      this.net.peerSamples.length = 0;
+      this.net.lastSeqSeen = -1;
+
+      this.myDeath = null;
+      this.peerDeath = null;
+      this.resolveAt = 0;
+      this.roundApplied = false;
+      this.readyMe = false;
+      this.readyPeer = false;
+      this.tick = 0;
+      this.acc = 0;
+      this.elapsed = 0;
+      this.particles.reset();
+      this.dayFactor = 0;
+      this.targetNight = 0;
+
+      let startLocal = hostSide ? payload.startAt : this.net.toLocal(payload.startAt);
+      if (!hostSide && !this.net.clockReady()) startLocal = now() + 3000;
+      this.roundStartMs = clamp(startLocal, now() + 900, now() + 12000);
+
+      this.state = STATE.COUNTDOWN;
+      this.ui.show(null);
+      this.ui.showHud(true);
+      this.ui.hideCountdown();
+      this.ui.setCountdown(3, 'приготовься');
+      this.ui.showHint('Тап или пробел — взмах');
+      this.audio.ensure();
+    }
+
+    startSolo() {
+      this.audio.ensure();
+      this.audio.startMusic();
+      this.mode = 'solo';
+      this.round = 1;
+      this.seriesId = '';
+      this.myDeath = null;
+      this.peerDeath = null;
+      this.resolveAt = 0;
+      this.roundApplied = false;
+
+      this.pipeField = new PipeField((Math.random() * 4294967295) >>> 0);
+      this.me.species = this.settings.species;
+      this.me.reset(0);
+      this.particles.reset();
+      this.history.clear();
+      this.tick = 0;
+      this.acc = 0;
+      this.elapsed = 0;
+      this.dayFactor = 0;
+      this.targetNight = 0;
+      this.shake = 0;
+
+      this.state = STATE.COUNTDOWN;
+      this.roundStartMs = now() + 1600;
+      this.ui.show(null);
+      this.ui.showHud(true);
+      this.ui.setCountdown(2, 'тренировка');
+      this.ui.showHint('Тап или пробел — взмах');
+      this.audio.ensure();
+    }
+
+    /* ------------------------- раунд --------------------------- */
+
+    updateCountdown() {
+      const left = this.roundStartMs - now();
+      if (left <= 0) {
+        this.state = STATE.PLAY;
+        this.ui.hideCountdown();
+        this.ui.showBanner('Взмах!', 900);
+        this.audio.tone(660, 0.16, 'triangle', 0.14, 990);
+        this.acc = 0;
+        this.lastFrame = performance.now();
+        return;
+      }
+      const num = Math.ceil(left / 1000);
+      this.ui.setCountdown(num, left < 900 ? 'полетели' : 'приготовься');
+    }
+
+    flap() {
+      if (this.state !== STATE.PLAY) return;
+      if (!this.me.alive) return;
+      if (this.me.flap()) {
+        this.audio.flap();
+        const s = SPECIES[this.me.species] || SPECIES.ara;
+        this.particles.flap(BIRD_X, this.me.y, s.wingAccent);
+      }
+    }
+
+    die(cause) {
+      if (!this.me.alive) return;
+      this.me.alive = false;
+      // Во время отката смерть уже случилась раньше — сохраняем её исходное
+      // время и не рассылаем событие повторно.
+      this.me.deadAt = this.rollingBack && this.myDeath ? this.myDeath.at : now();
+      this.myDeath = { at: this.me.deadAt, score: this.me.score };
+      if (this.rollingBack) return;
+
+      this.audio.crash();
+      this.shake = 1;
+      this.flash = 0.7;
+      const s = SPECIES[this.me.species] || SPECIES.ara;
+      this.particles.crash(BIRD_X, this.me.y, s.body);
+
+      if (this.mode === 'solo') {
+        this.finishSolo();
+        return;
+      }
+      if (!this.peerDeath) this.ui.showBanner('Соперник ещё летит…', 1600);
+
+      this.net.sendEvent('DEATH', {
+        round: this.round,
+        at: this.me.deadAt,
+        score: this.me.score,
+        dist: Math.round(this.me.distance),
+        cause: cause || 'pipe'
+      });
+      this.checkRoundEnd();
+    }
+
+    finishSolo() {
+      const bestBefore = this.lb.soloBest;
+      const record = this.me.score > bestBefore && this.me.score > 0;
+      this.lb.addSolo(this.me.score, this.me.species);
+      this.cloud.publishScore();
+
+      this.state = STATE.ROUND;
+      if (record) this.audio.win();
+      else this.audio.lose();
+
+      this.ui.showHud(false);
+      this.ui.showRound({
+        kicker: 'Тренировка',
+        title: record ? 'Новый рекорд!' : 'Полёт окончен',
+        tone: record ? 'win' : '',
+        sub: record ? 'Рекорд обновлён: ' + this.lb.soloBest + ' очков' : 'Лучший результат: ' + this.lb.soloBest + ' очков',
+        me: this.me.score,
+        opp: this.lb.soloBest,
+        oppLabel: 'Рекорд',
+        rematchLabel: 'Ещё раз',
+        status: this.lb.data.session.soloRuns + '-й забег',
+        pips: null
+      });
+    }
+
+    checkRoundEnd() {
+      if (this.mode !== 'online') return;
+      if (this.roundApplied) return;
+      if (!this.myDeath || !this.peerDeath) return;
+      if (this.resolveAt) return;
+      // Хосту нужно чуть меньше времени: он рассылает RESULT. Гость ждёт
+      // чуть дольше, чтобы принять решение хоста, но не зависнуть без него.
+      const wait = this.net.isHost() ? 380 : 1400;
+      this.resolveAt = now() + wait;
+      this.ui.showBanner('Считаем результат…', 1200);
+    }
+
+    resolveRound() {
+      this.resolveAt = 0;
+      if (this.roundApplied) return;
+      const a = this.myDeath;
+      const b = this.peerDeath;
+      if (!a || !b) return;
+
+      const diff = Math.abs(a.at - b.at);
+      let winner;
+      if (diff < 50) winner = 'draw';
+      else winner = a.at > b.at ? 'me' : 'peer';
+
+      if (this.net.isHost()) {
+        // Победитель передаётся в абсолютных терминах (host/guest/draw),
+        // иначе каждый клиент прочитает «me» как свою победу.
+        const absolute = winner === 'me' ? 'host' : winner === 'peer' ? 'guest' : 'draw';
+        this.net.sendEvent('RESULT', {
+          round: this.round,
+          winner: absolute,
+          tMe: a.at,
+          tPeer: b.at,
+          diff: Math.round(diff)
+        });
+      }
+      this.applyRoundResult(winner, diff);
+    }
+
+    applyRoundResult(winner, diff) {
+      if (this.roundApplied) return;
+      this.roundApplied = true;
+
+      this.state = STATE.ROUND;
+      this.ui.showHud(false);
+
+      if (winner === 'me') this.series.me++;
+      else if (winner === 'peer') this.series.peer++;
+      else this.series.draws++;
+
+      this.lb.addDuel({
+        win: winner === 'me',
+        draw: winner === 'draw',
+        myScore: this.me.score,
+        oppScore: this.peerVisScore,
+        mode: this.netMode
+      });
+      this.cloud.publishScore();
+
+      if (winner === 'me') this.audio.win();
+      else if (winner === 'peer') this.audio.lose();
+      else this.audio.point();
+
+      const seriesOver = this.seriesNeed > 1 &&
+        (this.series.me >= this.seriesNeed || this.series.peer >= this.seriesNeed);
+
+      if (seriesOver) {
+        this.showMatchScreen();
+        return;
+      }
+
+      const titles = { me: 'Победа', peer: 'Поражение', draw: 'Ничья' };
+      const tones = { me: 'win', peer: 'lose', draw: 'draw' };
+      const subs = {
+        me: 'Ты продержался дольше' + (diff ? ' на ' + Math.round(diff) + ' мс' : ''),
+        peer: 'Соперник продержался дольше' + (diff ? ' на ' + Math.round(diff) + ' мс' : ''),
+        draw: 'Разница меньше 50 мс — честная ничья'
+      };
+
+      const pips = [];
+      for (let i = 0; i < this.seriesNeed; i++) pips.push(i < this.series.me ? 'me' : '');
+      for (let i = 0; i < this.seriesNeed; i++) pips.push(i < this.series.peer ? 'peer' : '');
+
+      this.ui.showRound({
+        kicker: 'Раунд ' + this.round + ' · ' + (MODE_NAMES[this.netMode] || ''),
+        title: titles[winner],
+        tone: tones[winner],
+        sub: subs[winner],
+        me: this.me.score,
+        opp: this.peerVisScore,
+        oppLabel: (this.net.peer && this.net.peer.name) || 'Соперник',
+        rematchLabel: 'Реванш',
+        status: 'Нажми «Реванш», когда будешь готов',
+        pips
+      });
+    }
+
+    showMatchScreen() {
+      this.state = STATE.MATCH;
+      this.ui.showHud(false);
+      const won = this.series.me > this.series.peer;
+      if (won) this.audio.win();
+      else this.audio.lose();
+
+      this.ui.showMatch({
+        title: won ? 'Серия твоя' : 'Серия за соперником',
+        tone: won ? 'win' : 'lose',
+        sub: (MODE_NAMES[this.netMode] || '') + ' · ' + (won ? 'красивая победа' : 'реванш?'),
+        score: this.series.me + ' : ' + this.series.peer
+      });
+    }
+
+    rematch() {
+      if (this.mode === 'solo') {
+        this.startSolo();
+        return;
+      }
+      if (this.readyMe) return;
+      this.readyMe = true;
+      this.ui.setRematchDisabled(true, 'Ждём соперника…');
+      this.ui.setRematchStatus('Ты готов. Ждём соперника…', 'ok');
+      this.net.sendEvent('READY', { round: this.round, matchOver: this.state === STATE.MATCH });
+      this.maybeStartRematch();
+    }
+
+    newMatch() {
+      if (this.mode === 'solo') {
+        this.startSolo();
+        return;
+      }
+      this.wantNewMatch = true;
+      this.rematch();
+    }
+
+    maybeStartRematch() {
+      if (!this.net.isHost()) return;
+      if (!this.readyMe || !this.readyPeer) return;
+      if (!this.net.peer) return;
+      const reset = this.wantNewMatch;
+      this.wantNewMatch = false;
+      this.readyMe = false;
+      this.readyPeer = false;
+      if (reset) {
+        this.seriesId = now().toString(36) + '-' + Math.random().toString(36).slice(2, 6);
+      }
+      this.startOnlineRound((this.round || 1) + 1, reset);
+    }
+
+    /* ---------------------- сетевые события -------------------- */
+
+    onCloudChange() {
+      if (this.ui.current === 'lobby') {
+        this.ui.renderRooms(this.cloud.roomList(), this.cloud.state);
+      }
+      if (this.ui.current === 'leaderboard' && this.lb.tab === 'global') {
+        this.ui.renderLeaderboard();
+      }
+    }
+
+    onNetStatus(status) {
+      if (status === 'waiting') {
+        if (this.state === STATE.LOBBY) this.ui.setLobbyStatus('Комната готова. Ждём соперника…', 'ok');
+      }
+      if (status === 'error') {
+        if (this.state === STATE.LOBBY) this.ui.setLobbyStatus('Не удалось войти в комнату.', 'bad');
+      }
+    }
+
+    onPeerJoined(peer) {
+      this.isHost = this.net.isHost();
+      if (this.lobbyTimer) {
+        clearTimeout(this.lobbyTimer);
+        this.lobbyTimer = null;
+      }
+      // В комнате уже двое — убираем её из списка открытых.
+      this.cloud.clearRoom();
+      this.ui.showLobbyPeer(peer, this.isHost);
+      if (this.state === STATE.LOBBY) {
+        this.ui.setLobbyStatus('Соперник подключён. ' + (this.isHost ? 'Можно начинать.' : 'Ждём старта от хоста.'), 'ok');
+      }
+      this.ui.toast('Соперник подключился');
+      this.audio.tone(880, 0.16, 'triangle', 0.12);
+    }
+
+    onPeerHello(peer) {
+      if (peer && peer.name) this.ui.showLobbyPeer(peer, this.net.isHost());
+      this.isHost = this.net.isHost();
+    }
+
+    onPeerStatePacket(sample, raw) {
+      // Пакеты прошлого раунда не должны просачиваться в новый.
+      if (this.mode === 'online' && raw && raw.r !== this.round) return;
+      this.peerVisScore = sample.sc;
+      this.peerAliveVisual = !!sample.a;
+      if (this.mode !== 'online') return;
+      if (this.state !== STATE.PLAY && this.state !== STATE.ROUND && this.state !== STATE.MATCH) return;
+
+      if (this.lastPeerScore == null) this.lastPeerScore = sample.sc;
+      if (sample.sc !== this.lastPeerScore) {
+        if (this.state === STATE.PLAY) {
+          this.ui.bump('opp');
+          this.audio.tone(520, 0.05, 'triangle', 0.05);
+        }
+        this.lastPeerScore = sample.sc;
+      }
+    }
+
+    onPeerEvent(ev) {
+      if (!ev || !ev.type) return;
+
+      if (ev.type === 'LEAVE') {
+        this.ui.toast('Соперник вышел из матча');
+        this.quitToMenu();
+        return;
+      }
+
+      if (ev.type === 'START') {
+        if (this.mode !== 'online') return;
+        this.isHost = this.net.isHost();
+        if (!this.isHost) this.beginRound(ev, false);
+        return;
+      }
+
+      if (ev.type === 'DEATH') {
+        if (ev.round !== this.round) return;
+        const localAt = this.net.toLocal(ev.at);
+        this.peerDeath = { at: localAt, score: ev.score | 0, raw: ev.at };
+        this.peerVisScore = ev.score | 0;
+        this.peerAliveVisual = false;
+        this.applyLateEvent(localAt);
+        this.checkRoundEnd();
+        return;
+      }
+
+      if (ev.type === 'RESULT') {
+        if (ev.round !== this.round) return;
+        if (this.roundApplied) return;
+        if (this.net.isHost()) return;
+        let w = ev.winner;
+        if (w === 'host') w = 'peer';
+        else if (w === 'guest') w = 'me';
+        this.applyRoundResult(w, ev.diff || 0);
+        return;
+      }
+
+      if (ev.type === 'READY') {
+        this.readyPeer = true;
+        if (ev.matchOver) this.wantNewMatch = true;
+        if (this.state === STATE.ROUND || this.state === STATE.MATCH) {
+          this.ui.setRematchStatus('Соперник готов. Ждём тебя…', 'ok');
+        }
+        this.maybeStartRematch();
+        return;
+      }
+    }
+
+    // Rollback: приходит поздний пакет о смерти соперника. Откатываем
+    // локальную симуляцию к моменту события и переигрываем её до текущего
+    // тика — так мы детерминированно понимаем, был ли я ещё жив в тот
+    // момент. Плюс это сбрасывает возможные визуальные «прыжки».
+    applyLateEvent(localTime) {
+      if (this.mode !== 'online' || !this.roundStartMs) return;
+      const evtTick = Math.round((localTime - this.roundStartMs) / STEP_MS);
+      if (!isFinite(evtTick) || evtTick <= 0) return;
+      if (this.tick - evtTick < 4) return;
+      if (!this.history.size) return;
+
+      const ok = this.rollbackTo(evtTick);
+      if (ok) {
+        this.rollbackCount++;
+        this.rollbackFlash = 1.2;
+      }
+    }
+
+    rollbackTo(evtTick) {
+      const rec = this.history.find(evtTick);
+      if (!rec) return false;
+      const liveTick = this.tick;
+      if (liveTick <= rec.tick) return false;
+
+      this.rollingBack = true;
+      this.me.restore(rec);
+      this.tick = rec.tick;
+      this.history.clear();
+
+      let guard = 0;
+      while (this.tick < liveTick && guard++ < 1200) {
+        this.tick++;
+        this.me.step(FIXED_DT);
+        if (this.me.alive) {
+          this.checkProgress();
+          this.checkCollisions();
+        }
+        this.history.push(this.me.snapshot(this.tick));
+      }
+      this.rollingBack = false;
+      return true;
+    }
+
+    onPeerLost(reason) {
+      if (this.state === STATE.MENU || this.state === STATE.LOBBY) {
+        this.ui.setLobbyStatus('Соперник отключился. Ждём восстановления…', 'bad');
+        this.ui.hideLobbyPeer();
+        return;
+      }
+      if (this.state === STATE.DISCONNECT) return;
+
+      this.state = STATE.DISCONNECT;
+      this.discLeft = 10;
+      this.ui.showHud(false);
+      this.ui.hideCountdown();
+      this.ui.showDisconnect({
+        title: 'Соперник отключился',
+        sub: 'Пробую восстановить соединение…',
+        timer: this.discLeft
+      });
+      this.startDisconnectTicker();
+    }
+
+    startDisconnectTicker() {
+      this.stopDisconnectTicker();
+      this.disconnectTicker = setInterval(() => {
+        this.discLeft = Math.max(0, this.discLeft - 1);
+        if (this.state === STATE.DISCONNECT) {
+          const title = this.discLeft > 0 ? 'Соперник отключился' : 'Соединение не восстановлено';
+          const sub = this.discLeft > 0
+            ? 'Пробую восстановить соединение…'
+            : 'Можно подождать ещё или выйти в меню.';
+          this.ui.showDisconnect({ title, sub, timer: this.discLeft });
+        }
+        if (this.discLeft <= 0) this.stopDisconnectTicker();
+      }, 1000);
+    }
+
+    stopDisconnectTicker() {
+      if (this.disconnectTicker) clearInterval(this.disconnectTicker);
+      this.disconnectTicker = null;
+    }
+
+    onReconnectFailed() {
+      if (this.state !== STATE.DISCONNECT) return;
+      this.stopDisconnectTicker();
+      this.ui.showDisconnect({
+        title: 'Соединение не восстановлено',
+        sub: 'Соперник не вернулся за 10 секунд. Можно подождать ещё.',
+        timer: null
+      });
+    }
+
+    onPeerRestored() {
+      this.stopDisconnectTicker();
+      this.ui.toast('Соединение восстановлено');
+      if (this.state !== STATE.DISCONNECT) {
+        if (this.state === STATE.LOBBY) this.ui.setLobbyStatus('Соперник снова на связи', 'ok');
+        return;
+      }
+      this.state = STATE.ROUND;
+      this.roundApplied = false;
+      this.myDeath = null;
+      this.peerDeath = null;
+      this.resolveAt = 0;
+      this.readyMe = false;
+      this.readyPeer = false;
+      this.ui.showHud(false);
+      this.ui.showRound({
+        kicker: 'Связь восстановлена',
+        title: 'Раунд переиграем',
+        tone: 'draw',
+        sub: 'Соединение прервалось — начнём заново, без потери счёта серии.',
+        me: this.series.me,
+        opp: this.series.peer,
+        oppLabel: 'Серия',
+        rematchLabel: 'Продолжить',
+        status: 'Нажми «Продолжить», когда будешь готов',
+        pips: null
+      });
+    }
+
+    /* ------------------------- главный цикл -------------------- */
+
+    frame(ts) {
+      const dt = Math.min(0.1, Math.max(0, (ts - this.lastFrame) / 1000));
+      this.lastFrame = ts;
+      this.update(dt);
+      this.render();
+      this.raf = requestAnimationFrame(this.frameBound);
+    }
+
+    update(dt) {
+      this.time += dt;
+      this.shake = Math.max(0, this.shake - dt * 2.4);
+      this.flash = Math.max(0, this.flash - dt * 1.8);
+      this.rollbackFlash = Math.max(0, this.rollbackFlash - dt);
+
+      if (this.state === STATE.MENU || this.state === STATE.LOBBY) {
+        this.menuScroll += dt * (this.state === STATE.MENU ? 42 : 22);
+      }
+
+      if (this.state === STATE.PLAY || this.state === STATE.COUNTDOWN) {
+        const target = Math.floor(this.me.score / 20) % 2 === 1 ? 1 : 0;
+        this.targetNight = target;
+      }
+      this.dayFactor += (this.targetNight - this.dayFactor) * Math.min(1, dt * 1.5);
+
+      this.particles.update(dt);
+      this.updatePeerView(dt);
+
+      if (this.state === STATE.COUNTDOWN) this.updateCountdown();
+
+      if (this.state === STATE.PLAY) {
+        this.acc += dt;
+        let guard = 0;
+        while (this.acc >= FIXED_DT && guard++ < 10) {
+          this.acc -= FIXED_DT;
+          this.fixedStep();
+        }
+      } else if (this.state === STATE.ROUND || this.state === STATE.MATCH) {
+        if (!this.me.alive) this.me.step(Math.min(dt, 0.05));
+      }
+
+      if (this.resolveAt && now() >= this.resolveAt) this.resolveRound();
+
+      this.hudAcc += dt;
+      if (this.hudAcc > 0.1) {
+        this.hudAcc = 0;
+        if (this.state === STATE.PLAY || this.state === STATE.COUNTDOWN || this.state === STATE.ROUND) {
+          this.ui.updateHud();
+        }
+      }
+    }
+
+    fixedStep() {
+      this.tick++;
+      this.elapsed += FIXED_DT;
+      this.me.step(FIXED_DT);
+
+      if (this.me.alive) {
+        this.checkProgress();
+        this.checkCollisions();
+      }
+
+      this.history.push(this.me.snapshot(this.tick));
+
+      if (this.mode === 'online' && this.tick % 6 === 0) this.sendStateNow();
+      this.checkRoundEnd();
+    }
+
+    checkProgress() {
+      const silent = !!this.rollingBack;
+
+      // Счёт по дистанции — это stateless-формула, поэтому откат состояния
+      // не может «начислить» очки дважды.
+      // Труба i пройдена, когда её правый край ушёл левее птицы:
+      // FIRST_PIPE + i * SPACING + PIPE_W < distance
+      const passed = Math.max(
+        0,
+        Math.floor((this.me.distance - FIRST_PIPE - PIPE_W) / SPACING) + 1
+      );
+      if (passed > this.me.pipes) {
+        this.me.pipes = passed;
+        this.me.score += 1;
+        if (!silent) {
+          this.audio.point();
+          this.ui.bump('me');
+          this.particles.sparkle(BIRD_X + 8, this.me.y - 8, '#ffe9a3');
+        }
+      }
+
+      const rng = this.pipeField.range(this.me.distance);
+      for (let i = rng.from; i <= rng.to; i++) {
+        const p = this.pipeField.get(i);
+        if (!p.fruit || this.me.collected.has(i)) continue;
+        const dx = p.x + PIPE_W / 2 - this.me.distance;
+        const dy = p.fy - this.me.y;
+        if (dx * dx + dy * dy > 34 * 34) continue;
+
+        this.me.collected.add(i);
+        if (!silent) {
+          this.ui.bump('me');
+          this.particles.sparkle(BIRD_X + dx, this.me.y + dy, '#ffd166');
+        }
+
+        if (p.fruit === 2) {
+          this.me.score += 3;
+          if (!silent) {
+            this.audio.bonus(2);
+            this.ui.showBanner('Манго +3', 700);
+          }
+        } else if (p.fruit === 3) {
+          this.me.score += 1;
+          this.me.invUntil = this.elapsed + 3;
+          if (!silent) {
+            this.audio.star();
+            this.ui.showBanner('Неуязвимость 3 с', 1000);
+          }
+        } else {
+          this.me.score += 1;
+          if (!silent) this.audio.bonus(1);
+        }
+      }
+    }
+
+    checkCollisions() {
+      if (this.me.y + BIRD_R >= GROUND_Y) {
+        this.me.y = GROUND_Y - BIRD_R;
+        this.die('ground');
+        return;
+      }
+      if (this.me.y < BIRD_R + 2) {
+        this.me.y = BIRD_R + 2;
+        if (this.me.vy < 0) this.me.vy = 0;
+      }
+      if (this.elapsed < this.me.invUntil) return;
+      const hit = this.pipeField.hitTest(this.me.distance, this.me.y);
+      if (hit) this.die('pipe');
+    }
+
+    sendStateNow() {
+      if (this.mode !== 'online' || !this.net.peer) return;
+      this.net.sendState({
+        r: this.round,
+        y: Math.round(this.me.y * 100) / 100,
+        v: Math.round(this.me.vy),
+        d: Math.round(this.me.distance * 100) / 100,
+        sc: this.me.score,
+        a: this.me.alive ? 1 : 0,
+        i: this.elapsed < this.me.invUntil ? 1 : 0
+      });
+    }
+
+    updatePeerView(dt) {
+      if (this.mode !== 'online') return;
+      const samples = this.net.peerSamples;
+      if (!samples.length) {
+        this.peerVis.wing += dt * 10;
+        return;
+      }
+
+      // Смотрим в прошлое на interpDelay(): так у нас всегда есть два
+      // снапшота вокруг целевого времени, даже если пакеты шли неровно.
+      const delay = this.net.interpDelay();
+      const target = now() - delay;
+      let a = null;
+      let b = null;
+      for (let i = samples.length - 1; i >= 0; i--) {
+        if (samples[i].at <= target) {
+          a = samples[i];
+          b = samples[i + 1] || null;
+          break;
+        }
+      }
+      if (!a) {
+        a = samples[0];
+        b = samples[1] || samples[0];
+      }
+      if (!a) return;
+      if (!b) b = a;
+
+      const span = b.at - a.at;
+      const t = span > 0 ? clamp((target - a.at) / span, 0, 1) : 1;
+      this.peerVis.y = lerp(a.y, b.y, t);
+      this.peerVis.d = lerp(a.d, b.d, t);
+      this.peerVis.alive = b.a;
+      if (b.a) {
+        this.peerVis.wing += dt * 15;
+        this.peerVis.rot += (clamp((b.v || 0) / 900, -0.55, 1.15) - this.peerVis.rot) * Math.min(1, dt * 12);
+      } else {
+        this.peerVis.rot += dt * 2.6;
+      }
+    }
+
+    peerX() {
+      if (this.mode !== 'online') return BIRD_X + 26;
+      const rel = this.peerVis.d - this.me.distance;
+      if (this.netMode === 'sync') return BIRD_X + rel;
+      return BIRD_X + 26 + clamp(rel, -26, 26);
+    }
+
+    drawLogo() {
+      const c = $('#logo-canvas');
+      if (!c) return;
+      const ctx = c.getContext('2d');
+      const dpr = Math.min(2, window.devicePixelRatio || 1);
+      if (c.width !== 180 * dpr) {
+        c.width = 180 * dpr;
+        c.height = 120 * dpr;
+      }
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, 180, 120);
+      const t = this.time || 0;
+      drawParrot(ctx, 92, 64, Math.sin(t * 1.4) * 0.06, this.settings.species, t * 6, {
+        scale: 1.9,
+        wingAmp: 0.42 + Math.abs(Math.sin(t * 3.2)) * 0.35
+      });
+    }
+
+    /* ========================= отрисовка ======================= */
+
+    render() {
+      const ctx = this.ctx;
+      ctx.setTransform(this.scale, 0, 0, this.scale, 0, 0);
+      const inMenu = this.state === STATE.MENU || this.state === STATE.LOBBY;
+      const scroll = inMenu ? this.menuScroll : this.me.distance;
+      const night = this.dayFactor;
+
+      ctx.save();
+      if (this.shake > 0.001) {
+        const s = this.shake * 7;
+        ctx.translate(rand(-s, s), rand(-s, s));
+      }
+
+      this.drawSky(ctx, night);
+      this.drawStars(ctx, night);
+      this.drawSunMoon(ctx, night, scroll);
+      this.drawRidge(ctx, scroll * 0.045, 0.045, 486, 96, 'mountainFar', night, 130);
+      this.drawRidge(ctx, scroll * 0.09, 0.09, 512, 128, 'mountainNear', night, 96);
+      this.drawJungle(ctx, scroll * 0.17, night);
+      this.drawMidLeaves(ctx, scroll * 0.34, night);
+
+      if (!inMenu) {
+        this.drawPipes(ctx, night);
+        this.drawFruits(ctx, night);
+        if (this.mode === 'online') this.drawPeer(ctx);
+        this.drawMe(ctx);
+      } else {
+        this.drawMenuBirds(ctx);
+      }
+
+      this.drawGround(ctx, scroll, night);
+      this.particles.draw(ctx);
+      this.drawForeground(ctx, scroll, night);
+
+      if (night > 0.01) {
+        ctx.fillStyle = `rgba(8,22,48,${night * 0.13})`;
+        ctx.fillRect(0, 0, VW, VH);
+      }
+      this.drawVignette(ctx);
+      ctx.restore();
+
+      if (this.flash > 0.01) {
+        ctx.fillStyle = `rgba(255,120,90,${this.flash * 0.28})`;
+        ctx.fillRect(0, 0, VW, VH);
+      }
+
+      if (inMenu) this.drawLogo();
+    }
+
+    drawSky(ctx, night) {
+      const g = ctx.createLinearGradient(0, 0, 0, GROUND_Y + 40);
+      g.addColorStop(0, col('skyTop', night));
+      g.addColorStop(0.62, col('skyBot', night));
+      g.addColorStop(1, col('skyBot', night));
+      ctx.fillStyle = g;
+      ctx.fillRect(0, 0, VW, GROUND_Y + 40);
+    }
+
+    drawStars(ctx, night) {
+      if (night < 0.02) return;
+      ctx.save();
+      for (const s of this.stars) {
+        const tw = 0.55 + Math.sin(this.time * 1.7 + s.p) * 0.45;
+        ctx.globalAlpha = night * tw * 0.9;
+        ctx.fillStyle = '#eaf6ff';
+        ctx.beginPath();
+        ctx.arc(s.x, s.y, s.r, 0, TAU);
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+
+    drawSunMoon(ctx, night, scroll) {
+      const x = VW * 0.76 - ((scroll * 0.012) % 90);
+      const y = 118 + Math.sin(this.time * 0.25) * 3;
+
+      if (night < 0.98) {
+        ctx.save();
+        ctx.globalAlpha = 1 - night;
+        const glow = ctx.createRadialGradient(x, y, 8, x, y, 82);
+        glow.addColorStop(0, 'rgba(255,244,190,0.55)');
+        glow.addColorStop(0.45, 'rgba(255,224,140,0.16)');
+        glow.addColorStop(1, 'rgba(255,224,140,0)');
+        ctx.fillStyle = glow;
+        ctx.beginPath();
+        ctx.arc(x, y, 82, 0, TAU);
+        ctx.fill();
+        ctx.fillStyle = '#fff2b8';
+        ctx.beginPath();
+        ctx.arc(x, y, 27, 0, TAU);
+        ctx.fill();
+        ctx.restore();
+      }
+
+      if (night > 0.02) {
+        ctx.save();
+        ctx.globalAlpha = night;
+        const glow = ctx.createRadialGradient(x + 18, y + 8, 6, x + 18, y + 8, 70);
+        glow.addColorStop(0, 'rgba(210,232,255,0.4)');
+        glow.addColorStop(1, 'rgba(210,232,255,0)');
+        ctx.fillStyle = glow;
+        ctx.beginPath();
+        ctx.arc(x + 18, y + 8, 70, 0, TAU);
+        ctx.fill();
+        ctx.fillStyle = '#e8f1ff';
+        ctx.beginPath();
+        ctx.arc(x + 18, y + 8, 23, 0, TAU);
+        ctx.fill();
+        ctx.fillStyle = 'rgba(190,210,235,0.55)';
+        ctx.beginPath();
+        ctx.arc(x + 11, y + 2, 5.5, 0, TAU);
+        ctx.fill();
+        ctx.beginPath();
+        ctx.arc(x + 24, y + 15, 3.6, 0, TAU);
+        ctx.fill();
+        ctx.restore();
+      }
+    }
+
+    drawRidge(ctx, scrollScaled, parallax, baseY, step, colorKey, night, maxH) {
+      const off = ((scrollScaled % step) + step) % step;
+      const baseIndex = Math.floor(scrollScaled / step);
+      ctx.fillStyle = col(colorKey, night);
+      ctx.beginPath();
+      ctx.moveTo(-step * 2, VH);
+      ctx.lineTo(-step * 2, baseY);
+      for (let i = -1; i <= Math.ceil(VW / step) + 2; i++) {
+        const x = i * step - off;
+        const k = baseIndex + i;
+        const h = 46 + (hashString('ridge' + k) % maxH);
+        ctx.lineTo(x, baseY);
+        ctx.lineTo(x + step * 0.5, baseY - h);
+        ctx.lineTo(x + step, baseY);
+      }
+      ctx.lineTo(VW + step * 2, baseY);
+      ctx.lineTo(VW + step * 2, VH);
+      ctx.closePath();
+      ctx.fill();
+    }
+
+    drawJungle(ctx, scrollScaled, night) {
+      const step = 108;
+      const off = ((scrollScaled % step) + step) % step;
+      const baseIndex = Math.floor(scrollScaled / step);
+
+      ctx.fillStyle = col('jungleDark', night);
+      ctx.beginPath();
+      ctx.moveTo(-step, VH);
+      for (let i = -1; i <= Math.ceil(VW / step) + 2; i++) {
+        const x = i * step - off;
+        const k = baseIndex + i;
+        const h = 40 + (hashString('j1' + k) % 58);
+        ctx.lineTo(x, 548);
+        ctx.quadraticCurveTo(x + step * 0.5, 548 - h * 1.7, x + step, 548);
+      }
+      ctx.lineTo(VW + step, VH);
+      ctx.closePath();
+      ctx.fill();
+
+      ctx.fillStyle = col('jungle', night);
+      ctx.beginPath();
+      ctx.moveTo(-step, VH);
+      for (let i = -1; i <= Math.ceil(VW / step) + 2; i++) {
+        const x = i * step - off + 26;
+        const k = baseIndex + i;
+        const h = 26 + (hashString('j2' + k) % 42);
+        ctx.lineTo(x, 566);
+        ctx.quadraticCurveTo(x + step * 0.5, 566 - h * 1.5, x + step, 566);
+      }
+      ctx.lineTo(VW + step, VH);
+      ctx.closePath();
+      ctx.fill();
+    }
+
+    drawMidLeaves(ctx, scrollScaled, night) {
+      ctx.save();
+      ctx.fillStyle = col('leaf', night);
+      ctx.globalAlpha = 0.92;
+      const sway = Math.sin(this.time * 0.6) * 6;
+      this.palmLeaf(ctx, -18, 300 + sway, -0.35, 116, 30, col('leaf', night));
+      this.palmLeaf(ctx, VW + 16, 258 - sway, Math.PI + 0.3, 104, 26, col('leaf', night));
+      this.palmLeaf(ctx, -10, 470 - sway * 0.6, -0.9, 92, 24, col('leafFront', night));
+      ctx.restore();
+    }
+
+    palmLeaf(ctx, x, y, angle, len, width, color) {
+      ctx.save();
+      ctx.translate(x, y);
+      ctx.rotate(angle);
+      ctx.fillStyle = color;
+      ctx.beginPath();
+      ctx.moveTo(0, 0);
+      ctx.quadraticCurveTo(len * 0.45, -width, len, -width * 0.18);
+      ctx.quadraticCurveTo(len * 0.5, width * 0.55, 0, 0);
+      ctx.fill();
+      ctx.globalAlpha *= 0.85;
+      for (let i = 1; i <= 6; i++) {
+        const t = i / 7;
+        const px = len * t;
+        const py = -width * Math.sin(t * Math.PI) * 0.4;
+        ctx.beginPath();
+        ctx.ellipse(px, py + 4, len * 0.1, width * 0.16, -0.7, 0, TAU);
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+
+    drawGround(ctx, scroll, night) {
+      const g = ctx.createLinearGradient(0, GROUND_Y, 0, VH);
+      g.addColorStop(0, col('ground', night));
+      g.addColorStop(0.45, col('ground', night));
+      g.addColorStop(1, col('groundDark', night));
+      ctx.fillStyle = g;
+      ctx.fillRect(0, GROUND_Y, VW, VH - GROUND_Y);
+
+      ctx.fillStyle = col('groundDark', night, 0.55);
+      ctx.fillRect(0, GROUND_Y, VW, 3);
+
+      // травинки, бегущие вместе с землёй
+      const step = 26;
+      const off = ((scroll % step) + step) % step;
+      ctx.strokeStyle = col('bambooDark', night, 0.55);
+      ctx.lineWidth = 2;
+      for (let i = -1; i < VW / step + 2; i++) {
+        const x = i * step - off;
+        const h = 6 + (hashString('g' + Math.floor(i + scroll / step)) % 9);
+        ctx.beginPath();
+        ctx.moveTo(x, GROUND_Y + 2);
+        ctx.quadraticCurveTo(x + 3, GROUND_Y - h * 0.6, x + 6, GROUND_Y - h);
+        ctx.stroke();
+      }
+
+      // фактура песка
+      ctx.fillStyle = col('groundDark', night, 0.35);
+      const off2 = ((scroll * 0.6) % 44 + 44) % 44;
+      for (let i = 0; i < 22; i++) {
+        const x = ((i * 37 + off2) % (VW + 40)) - 20;
+        const y = GROUND_Y + 16 + ((i * 53) % 58);
+        ctx.beginPath();
+        ctx.ellipse(x, y, 4 + (i % 3), 1.6, 0, 0, TAU);
+        ctx.fill();
+      }
+    }
+
+    drawPipes(ctx, night) {
+      const list = this.pipeField.visible(this.me.distance);
+      for (const item of list) {
+        const p = item.pipe;
+        const sx = item.sx;
+        const topH = p.topHeight();
+        const botY = p.bottomY();
+
+        this.drawBamboo(ctx, sx, -24, PIPE_W, topH + 24, night);
+        this.drawBamboo(ctx, sx, botY, PIPE_W, GROUND_Y - botY + 8, night);
+
+        this.drawBambooCap(ctx, sx, topH, night, true);
+        this.drawBambooCap(ctx, sx, botY, night, false);
+
+        this.drawPipeLeaves(ctx, sx + PIPE_W * 0.5, topH - 4, night, p.sway, true);
+        this.drawPipeLeaves(ctx, sx + PIPE_W * 0.5, botY + 4, night, p.sway + 1.6, false);
+      }
+    }
+
+    drawBamboo(ctx, x, y, w, h, night) {
+      if (h <= 0) return;
+      const g = ctx.createLinearGradient(x, 0, x + w, 0);
+      g.addColorStop(0, col('bambooDark', night));
+      g.addColorStop(0.22, col('bamboo', night));
+      g.addColorStop(0.52, col('bambooLight', night));
+      g.addColorStop(0.82, col('bamboo', night));
+      g.addColorStop(1, col('bambooDark', night));
+      ctx.fillStyle = g;
+      roundRect(ctx, x, y, w, h, 12);
+      ctx.fill();
+
+      ctx.save();
+      ctx.strokeStyle = col('bambooDark', night, 0.65);
+      ctx.lineWidth = 2.5;
+      for (let ny = y + 30; ny < y + h - 8; ny += 46) {
+        ctx.beginPath();
+        ctx.moveTo(x + 3, ny);
+        ctx.quadraticCurveTo(x + w / 2, ny + 5, x + w - 3, ny);
+        ctx.stroke();
+        ctx.globalAlpha = 0.35;
+        ctx.beginPath();
+        ctx.moveTo(x + 3, ny + 5);
+        ctx.quadraticCurveTo(x + w / 2, ny + 10, x + w - 3, ny + 5);
+        ctx.stroke();
+        ctx.globalAlpha = 1;
+      }
+      ctx.restore();
+
+      // блик
+      ctx.fillStyle = col('bambooLight', night, 0.45);
+      roundRect(ctx, x + 7, y + 4, 7, Math.max(0, h - 8), 4);
+      ctx.fill();
+    }
+
+    drawBambooCap(ctx, x, edgeY, night, isTop) {
+      const w = PIPE_W + 12;
+      const h = 26;
+      const y = isTop ? edgeY - h + 6 : edgeY - 6;
+      const g = ctx.createLinearGradient(x - 6, 0, x + w, 0);
+      g.addColorStop(0, col('bambooDark', night));
+      g.addColorStop(0.3, col('bambooLight', night));
+      g.addColorStop(0.7, col('bamboo', night));
+      g.addColorStop(1, col('bambooDark', night));
+      ctx.fillStyle = g;
+      roundRect(ctx, x - 6, y, w, h, 9);
+      ctx.fill();
+      ctx.strokeStyle = col('bambooDark', night, 0.5);
+      ctx.lineWidth = 2;
+      roundRect(ctx, x - 6, y, w, h, 9);
+      ctx.stroke();
+    }
+
+    drawPipeLeaves(ctx, cx, cy, night, phase, up) {
+      ctx.save();
+      ctx.fillStyle = col('leaf', night);
+      ctx.globalAlpha = 0.95;
+      const dir = up ? -1 : 1;
+      for (let i = 0; i < 3; i++) {
+        const a = phase + i * 1.1;
+        const len = 22 + i * 5;
+        ctx.save();
+        ctx.translate(cx + (i - 1) * 12, cy);
+        ctx.rotate(dir * (0.5 + Math.sin(a) * 0.12) + (i - 1) * 0.5);
+        ctx.beginPath();
+        ctx.ellipse(len * 0.5, 0, len * 0.55, 5.5, 0, 0, TAU);
+        ctx.fill();
+        ctx.restore();
+      }
+      ctx.restore();
+    }
+
+    drawFruits(ctx, night) {
+      const list = this.pipeField.visible(this.me.distance);
+      for (const item of list) {
+        const p = item.pipe;
+        if (!p.fruit || this.me.collected.has(p.index)) continue;
+        const x = item.sx + PIPE_W / 2;
+        const y = p.fy + Math.sin(this.time * 2 + p.index) * 3;
+        this.drawFruit(ctx, x, y, p.fruit, night);
+      }
+    }
+
+    drawFruit(ctx, x, y, kind, night) {
+      ctx.save();
+      ctx.translate(x, y);
+
+      if (kind === 1) {
+        // банан
+        ctx.rotate(-0.5);
+        ctx.strokeStyle = '#ffd23f';
+        ctx.lineWidth = 6;
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.arc(0, 0, 9, 0.25, Math.PI - 0.25);
+        ctx.stroke();
+        ctx.strokeStyle = '#c99a12';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.arc(0, 0, 9, 2.6, 3.1);
+        ctx.stroke();
+      } else if (kind === 2) {
+        // манго
+        ctx.fillStyle = '#ff9f1c';
+        ctx.beginPath();
+        ctx.ellipse(0, 0, 9.5, 11, -0.3, 0, TAU);
+        ctx.fill();
+        ctx.fillStyle = '#ff5d5d';
+        ctx.beginPath();
+        ctx.ellipse(2.5, 2.5, 5.5, 6.5, -0.3, 0, TAU);
+        ctx.fill();
+        ctx.fillStyle = '#3fae5a';
+        ctx.beginPath();
+        ctx.ellipse(6, -10, 4.5, 2, -0.7, 0, TAU);
+        ctx.fill();
+      } else {
+        // звезда
+        const pulse = 1 + Math.sin(this.time * 6) * 0.08;
+        ctx.scale(pulse, pulse);
+        ctx.shadowColor = 'rgba(255,231,120,0.9)';
+        ctx.shadowBlur = 14;
+        ctx.fillStyle = '#ffe36e';
+        starPath(ctx, 0, 0, 11, 5);
+        ctx.fill();
+        ctx.shadowBlur = 0;
+        ctx.fillStyle = 'rgba(255,255,255,0.75)';
+        starPath(ctx, 0, 0, 4, 5);
+        ctx.fill();
+      }
+
+      ctx.restore();
+    }
+
+    drawMe(ctx) {
+      const x = BIRD_X;
+      const y = this.me.y;
+      const s = SPECIES[this.me.species] || SPECIES.ara;
+
+      // тень на земле
+      ctx.save();
+      ctx.globalAlpha = 0.16;
+      ctx.fillStyle = '#000';
+      ctx.beginPath();
+      ctx.ellipse(x + 4, GROUND_Y - 2, 26, 6, 0, 0, TAU);
+      ctx.fill();
+      ctx.restore();
+
+      if (this.elapsed < this.me.invUntil && this.me.alive) {
+        ctx.save();
+        ctx.globalAlpha = 0.45 + Math.sin(this.time * 12) * 0.18;
+        ctx.strokeStyle = '#ffe36e';
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        ctx.arc(x, y, 26, 0, TAU);
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      drawParrot(ctx, x, y, this.me.rot, this.me.species, this.me.wing, {
+        scale: 1,
+        wingAmp: 0.42 + this.me.wingKick * 0.75
+      });
+    }
+
+    drawPeer(ctx) {
+      if (!this.net.peer) return;
+      const x = this.peerX();
+      const y = this.peerVis.y;
+      const species = this.net.peer.species || 'grey';
+
+      const offscreen = x < -30 || x > VW + 30;
+      if (offscreen) {
+        const edgeX = x < 0 ? 16 : VW - 16;
+        ctx.save();
+        ctx.globalAlpha = 0.9;
+        ctx.fillStyle = 'rgba(6,24,26,0.7)';
+        ctx.beginPath();
+        ctx.arc(edgeX, clamp(y, 40, VH - 40), 13, 0, TAU);
+        ctx.fill();
+        ctx.fillStyle = '#fff';
+        ctx.beginPath();
+        const dir = x < 0 ? -1 : 1;
+        ctx.moveTo(edgeX + dir * 5, clamp(y, 40, VH - 40));
+        ctx.lineTo(edgeX - dir * 4, clamp(y, 40, VH - 40) - 6);
+        ctx.lineTo(edgeX - dir * 4, clamp(y, 40, VH - 40) + 6);
+        ctx.closePath();
+        ctx.fill();
+        ctx.restore();
+        return;
+      }
+
+      // тень
+      ctx.save();
+      ctx.globalAlpha = 0.12;
+      ctx.fillStyle = '#000';
+      ctx.beginPath();
+      ctx.ellipse(x + 4, clamp(y + 34, 0, GROUND_Y - 2), 22, 5, 0, 0, TAU);
+      ctx.fill();
+      ctx.restore();
+
+      drawParrot(ctx, x, y, this.peerVis.rot, species, this.peerVis.wing, {
+        scale: 0.96,
+        alpha: 0.86,
+        wingAmp: 0.46
+      });
+
+      const name = (this.net.peer.name || 'Соперник').slice(0, 12);
+      ctx.save();
+      ctx.font = '600 10px "Segoe UI", system-ui, sans-serif';
+      const w = Math.max(44, ctx.measureText(name).width + 14);
+      roundRect(ctx, x - w / 2, y - 46, w, 17, 8);
+      ctx.fillStyle = 'rgba(4,20,22,0.55)';
+      ctx.fill();
+      ctx.fillStyle = 'rgba(255,255,255,0.86)';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(name, x, y - 37);
+      ctx.restore();
+    }
+
+    drawMenuBirds(ctx) {
+      const t = this.time;
+      const bx = VW * 0.24 + Math.sin(t * 0.5) * 26;
+      const by = 250 + Math.sin(t * 1.1) * 14;
+      drawParrot(ctx, bx, by, Math.sin(t * 1.2) * 0.1, this.settings.species, t * 6.5, {
+        scale: 1.15,
+        alpha: 0.9,
+        wingAmp: 0.5
+      });
+      drawParrot(ctx, VW * 0.78 + Math.cos(t * 0.42) * 22, 200 + Math.cos(t * 0.9) * 12, Math.sin(t) * 0.08,
+        'cockatoo', t * 6 + 2, { scale: 0.78, alpha: 0.55, wingAmp: 0.45 });
+    }
+
+    drawForeground(ctx, scroll, night) {
+      ctx.save();
+      ctx.fillStyle = col('leafFront', night);
+      ctx.globalAlpha = 0.95;
+      const sway = Math.sin(this.time * 0.8) * 5;
+      this.palmLeaf(ctx, -24, VH - 30 + sway, -0.55, 150, 40, col('leafFront', night));
+      this.palmLeaf(ctx, VW + 24, VH - 46 - sway, Math.PI + 0.55, 138, 36, col('leafFront', night));
+      ctx.restore();
+    }
+
+    drawVignette(ctx) {
+      const g = ctx.createRadialGradient(VW / 2, VH / 2, VH * 0.32, VW / 2, VH / 2, VH * 0.85);
+      g.addColorStop(0, 'rgba(0,0,0,0)');
+      g.addColorStop(0.75, 'rgba(0,0,0,0.08)');
+      g.addColorStop(1, 'rgba(0,0,0,0.38)');
+      ctx.fillStyle = g;
+      ctx.fillRect(0, 0, VW, VH);
+    }
+  }
+
+  /* ===================== вспомогательная графика ================== */
+
+  function roundRect(ctx, x, y, w, h, r) {
+    const rr = Math.min(r, Math.abs(w) / 2, Math.abs(h) / 2);
+    ctx.beginPath();
+    ctx.moveTo(x + rr, y);
+    ctx.lineTo(x + w - rr, y);
+    ctx.quadraticCurveTo(x + w, y, x + w, y + rr);
+    ctx.lineTo(x + w, y + h - rr);
+    ctx.quadraticCurveTo(x + w, y + h, x + w - rr, y + h);
+    ctx.lineTo(x + rr, y + h);
+    ctx.quadraticCurveTo(x, y + h, x, y + h - rr);
+    ctx.lineTo(x, y + rr);
+    ctx.quadraticCurveTo(x, y, x + rr, y);
+    ctx.closePath();
+  }
+
+  function starPath(ctx, cx, cy, outer, points) {
+    const inner = outer * 0.45;
+    ctx.beginPath();
+    for (let i = 0; i < points * 2; i++) {
+      const r = i % 2 === 0 ? outer : inner;
+      const a = -Math.PI / 2 + (i * Math.PI) / points;
+      const x = cx + Math.cos(a) * r;
+      const y = cy + Math.sin(a) * r;
+      if (i === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    }
+    ctx.closePath();
+  }
+
+  /* ============================ запуск =========================== */
+
+  let instance = null;
+
+  window.ParrotFlapBoot = function (joinRoom, source, mqttConnect) {
+    if (instance) return;
+    const start = () => {
+      instance = new Game();
+      window.__PF = { game: instance, net: instance.net };
+      instance.boot(joinRoom, source, mqttConnect);
+    };
+    if (document.readyState === 'loading') {
+      document.addEventListener('DOMContentLoaded', start, { once: true });
+    } else {
+      start();
+    }
+  };
+})();

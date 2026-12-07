@@ -1,0 +1,318 @@
+<!doctype html>
+<html lang="ru" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, maximum-scale=1, user-scalable=no">
+<meta name="theme-color" content="#07171a">
+<meta name="description" content="Parrot Flap — браузерная дуэль на попугаях по P2P без сервера: предикция, интерполяция, rollback и измерение пинга.">
+<title>Parrot Flap — P2P-дуэль без границ</title>
+<link rel="stylesheet" href="style.css">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Crect width='100' height='100' rx='22' fill='%230b2b2c'/%3E%3Cellipse cx='52' cy='58' rx='26' ry='21' fill='%23e63946'/%3E%3Ccircle cx='66' cy='40' r='15' fill='%23e63946'/%3E%3Cpath d='M79 36 L95 42 L79 50 Z' fill='%23ffc93c'/%3E%3Ccircle cx='70' cy='36' r='3.4' fill='%2312181c'/%3E%3Cpath d='M36 58 Q22 46 16 66 Q30 70 40 66 Z' fill='%232a6fdb'/%3E%3C/svg%3E">
+</head>
+<body>
+<div id="app">
+  <div id="stage">
+    <canvas id="game" width="400" height="700" aria-label="Игровое поле"></canvas>
+
+    <!-- ===================== HUD ===================== -->
+    <div id="hud" class="hud" hidden>
+      <div class="hud-top">
+        <div class="hud-player hud-me">
+          <span class="hud-name">Ты</span>
+          <strong id="hud-score-me">0</strong>
+        </div>
+        <div class="hud-center">
+          <span id="hud-round-label">Раунд 1</span>
+          <span id="hud-series">0 : 0</span>
+        </div>
+        <div class="hud-player hud-opp">
+          <span class="hud-name" id="hud-opp-name">Соперник</span>
+          <strong id="hud-score-opp">0</strong>
+        </div>
+      </div>
+      <div class="hud-net" id="hud-net">
+        <span class="net-chip" id="hud-ping">— ms</span>
+        <span class="net-chip" id="hud-buffer">буфер —</span>
+        <span class="net-chip net-rb" id="hud-rollback">RB 0</span>
+      </div>
+      <button id="btn-quit" class="ghost-btn hud-quit" type="button">Меню</button>
+      <div id="hud-hint" class="hud-hint">Тап или пробел — взмах</div>
+    </div>
+
+    <!-- ===================== COUNTDOWN ===================== -->
+    <div id="countdown" class="countdown" hidden>
+      <span id="countdown-num">3</span>
+      <small id="countdown-sub">приготовься</small>
+    </div>
+
+    <div id="banner" class="banner" hidden></div>
+
+    <!-- ===================== MENU ===================== -->
+    <section class="screen screen-menu" data-screen="menu">
+      <div class="menu-scroll">
+        <div class="brand">
+          <canvas id="logo-canvas" width="180" height="120" aria-hidden="true"></canvas>
+          <h1>Parrot&nbsp;Flap</h1>
+          <p class="tagline">P2P-дуэль без границ</p>
+        </div>
+
+        <div class="menu-actions">
+          <button id="btn-solo" class="big-btn primary" type="button">
+            <span class="big-btn-title">Тренировка</span>
+            <span class="big-btn-sub">личный рекорд</span>
+          </button>
+          <button id="btn-online" class="big-btn" type="button">
+            <span class="big-btn-title">Онлайн-дуэль</span>
+            <span class="big-btn-sub">по коду комнаты, без сервера</span>
+          </button>
+          <button id="btn-leaderboard" class="big-btn" type="button">
+            <span class="big-btn-title">Личный зал славы</span>
+            <span class="big-btn-sub">топ-10 и история матчей</span>
+          </button>
+        </div>
+
+        <div class="menu-bottom">
+          <div class="mini-actions">
+            <button id="btn-settings" class="chip-btn" type="button">Настройки</button>
+            <button id="btn-help" class="chip-btn" type="button">Как играть</button>
+          </div>
+          <p id="net-status" class="net-status">Проверяю сетевой модуль…</p>
+          <p class="fineprint">Статика + WebRTC. Нужен HTTPS (GitHub Pages, Netlify, Vercel).</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- ===================== LOBBY ===================== -->
+    <section class="screen" data-screen="lobby" hidden>
+      <div class="panel">
+        <h2>Онлайн-дуэль</h2>
+        <p class="panel-sub">Один код — одна комната. Соперник вводит его у себя.</p>
+
+        <div class="field">
+          <label for="room-code">Код комнаты</label>
+          <div class="code-row">
+            <input id="room-code" type="text" inputmode="latin" autocomplete="off" spellcheck="false"
+                   maxlength="8" placeholder="ABC123" aria-label="Код комнаты">
+            <button id="btn-random" class="icon-btn" type="button" title="Случайный код">⟳</button>
+          </div>
+        </div>
+
+        <div class="field">
+          <span class="label">Режим</span>
+          <div class="mode-grid" id="mode-list">
+            <label class="mode"><input type="radio" name="netmode" value="last" checked>
+              <span><b>Кто последний</b><small>один раунд</small></span></label>
+            <label class="mode"><input type="radio" name="netmode" value="bo3">
+              <span><b>До 2 побед</b><small>best-of-3</small></span></label>
+            <label class="mode"><input type="radio" name="netmode" value="bo5">
+              <span><b>До 3 побед</b><small>best-of-5</small></span></label>
+            <label class="mode"><input type="radio" name="netmode" value="bo7">
+              <span><b>До 4 побед</b><small>best-of-7</small></span></label>
+            <label class="mode wide"><input type="radio" name="netmode" value="sync">
+              <span><b>Синхронные трубы</b><small>общий seed, погоня со сдвигом</small></span></label>
+          </div>
+        </div>
+
+        <div class="row">
+          <button id="btn-create" class="primary grow" type="button">Создать</button>
+          <button id="btn-join" class="grow" type="button">Войти по коду</button>
+        </div>
+
+        <div class="rooms-block">
+          <div class="rooms-head">
+            <span class="label">Открытые комнаты</span>
+            <button id="btn-refresh-rooms" class="icon-btn" type="button" title="Обновить список">⟳</button>
+          </div>
+          <div id="room-list" class="room-list">
+            <div class="rooms-empty">Ищу открытые комнаты…</div>
+          </div>
+        </div>
+
+        <div id="lobby-wait" class="lobby-wait" hidden>
+          <div class="lobby-code-box">
+            <span class="label">Код для соперника</span>
+            <div class="lobby-code-row">
+              <strong id="lobby-code">------</strong>
+              <button id="btn-copy" class="icon-btn" type="button" title="Скопировать">Копировать</button>
+            </div>
+          </div>
+          <p id="lobby-status" class="status-line">Подключаюсь к сигнальной сети…</p>
+          <div class="lobby-peer" id="lobby-peer" hidden>
+            <span class="dot"></span>
+            <span id="lobby-peer-name">Соперник</span>
+            <button id="btn-start" class="primary small" type="button" hidden>Начать</button>
+          </div>
+        </div>
+
+        <button id="btn-lobby-back" class="ghost-btn wide-btn" type="button">Назад</button>
+      </div>
+    </section>
+
+    <!-- ===================== ROUND RESULT ===================== -->
+    <section class="screen" data-screen="round" hidden>
+      <div class="panel center">
+        <span class="result-kicker" id="round-kicker">Раунд 1</span>
+        <h2 id="round-title">Победа</h2>
+        <p id="round-sub" class="panel-sub">Ты продержался дольше</p>
+        <div class="duel-score">
+          <div class="duel-side"><span>Ты</span><strong id="round-score-me">0</strong></div>
+          <div class="duel-vs">:</div>
+          <div class="duel-side"><span id="round-opp-label">Соперник</span><strong id="round-score-opp">0</strong></div>
+        </div>
+        <div class="series-track" id="series-track"></div>
+        <button id="btn-rematch" class="primary wide-btn" type="button">Реванш</button>
+        <p id="rematch-status" class="status-line">Ждём готовности обоих</p>
+        <button id="btn-round-menu" class="ghost-btn wide-btn" type="button">В меню</button>
+      </div>
+    </section>
+
+    <!-- ===================== MATCH RESULT ===================== -->
+    <section class="screen" data-screen="match" hidden>
+      <div class="panel center">
+        <span class="result-kicker">Серия завершена</span>
+        <h2 id="match-title">Ты победил</h2>
+        <p id="match-sub" class="panel-sub">Счёт серии</p>
+        <div class="match-score" id="match-score">2 : 1</div>
+        <button id="btn-match-again" class="primary wide-btn" type="button">Новый матч</button>
+        <button id="btn-match-menu" class="ghost-btn wide-btn" type="button">В меню</button>
+      </div>
+    </section>
+
+    <!-- ===================== DISCONNECT ===================== -->
+    <section class="screen" data-screen="disconnect" hidden>
+      <div class="panel center">
+        <h2 id="disc-title">Соперник отключился</h2>
+        <p id="disc-sub" class="panel-sub">Пробую восстановить соединение…</p>
+        <div class="disc-ring"><span id="disc-timer">10</span></div>
+        <button id="btn-disc-wait" class="primary wide-btn" type="button">Ждать ещё</button>
+        <button id="btn-disc-menu" class="ghost-btn wide-btn" type="button">В меню</button>
+      </div>
+    </section>
+
+    <!-- ===================== LEADERBOARD ===================== -->
+    <section class="screen" data-screen="leaderboard" hidden>
+      <div class="panel">
+        <h2>Личный зал славы</h2>
+        <p class="panel-sub">Всё хранится только на этом устройстве.</p>
+        <div class="tabs" id="lb-tabs">
+          <button class="tab is-active" data-tab="solo" type="button">Соло</button>
+          <button class="tab" data-tab="duels" type="button">Дуэли</button>
+          <button class="tab" data-tab="streaks" type="button">Серии</button>
+          <button class="tab" data-tab="global" type="button">Мир</button>
+          <button class="tab" data-tab="history" type="button">История</button>
+        </div>
+        <div id="lb-content" class="lb-content"></div>
+        <div class="session-stats" id="session-stats"></div>
+        <div class="row">
+          <button id="btn-lb-clear" class="danger ghost-btn grow" type="button">Очистить</button>
+          <button id="btn-lb-back" class="grow" type="button">Назад</button>
+        </div>
+        <div id="lb-confirm" class="confirm-box" hidden>
+          <p>Удалить все рекорды и историю? Отменить будет нельзя.</p>
+          <div class="row">
+            <button id="btn-lb-confirm" class="danger grow" type="button">Да, удалить</button>
+            <button id="btn-lb-cancel" class="grow" type="button">Отмена</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ===================== SETTINGS ===================== -->
+    <section class="screen" data-screen="settings" hidden>
+      <div class="panel">
+        <h2>Настройки</h2>
+        <div class="field">
+          <span class="label">Тема</span>
+          <div class="segmented" id="set-theme">
+            <button data-theme-value="dark" type="button">Тёмная</button>
+            <button data-theme-value="light" type="button">Светлая</button>
+          </div>
+        </div>
+        <div class="field">
+          <span class="label">Звук</span>
+          <div class="segmented" id="set-sound">
+            <button data-sound-value="on" type="button">Включён</button>
+            <button data-sound-value="off" type="button">Выключен</button>
+          </div>
+        </div>
+        <div class="field">
+          <span class="label">Попугай</span>
+          <div class="species-row" id="set-species">
+            <button data-species="ara" type="button"><i class="swatch sw-ara"></i>Ара</button>
+            <button data-species="cockatoo" type="button"><i class="swatch sw-cockatoo"></i>Какаду</button>
+            <button data-species="grey" type="button"><i class="swatch sw-grey"></i>Жако</button>
+          </div>
+        </div>
+        <div class="field">
+          <label for="set-name">Имя в дуэли</label>
+          <input id="set-name" type="text" maxlength="14" autocomplete="off" placeholder="Попугай">
+        </div>
+        <button id="btn-settings-back" class="primary wide-btn" type="button">Готово</button>
+      </div>
+    </section>
+
+    <!-- ===================== HELP ===================== -->
+    <section class="screen" data-screen="help" hidden>
+      <div class="panel">
+        <h2>Как играть</h2>
+        <ul class="help-list">
+          <li><b>Взмах:</b> тап по экрану, клик мышью или пробел. В соло — где угодно, в дуэли — по игровому полю.</li>
+          <li><b>Цель:</b> пролететь между бамбуковыми трубами. Труба или земля — конец раунда.</li>
+          <li><b>Фрукты:</b> банан +1, манго +3, звезда — 3 секунды неуязвимости.</li>
+          <li><b>Дуэль:</b> оба летят одновременно. Побеждает тот, кто продержался дольше. Если разница меньше 50 мс — ничья.</li>
+          <li><b>Синхронные трубы:</b> одинаковый seed и сдвиг по дистанции — видно, кто кого догоняет.</li>
+          <li><b>Связь:</b> прямой WebRTC-канал. Свой попугай управляется мгновенно, соперник сглаживается интерполяцией.</li>
+        </ul>
+        <p class="fineprint">Пинг показывается в HUD. Буфер интерполяции подстраивается под RTT автоматически.</p>
+        <button id="btn-help-back" class="primary wide-btn" type="button">Понятно</button>
+      </div>
+    </section>
+
+  </div>
+</div>
+
+<div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+<audio id="bgm" src="sounds/music.wav" loop preload="auto"></audio>
+
+<script src="game.js"></script>
+<script type="module">
+  // Trystero подключается с CDN. Пробуем несколько входных точек: публичные
+  // релеи — единственное, что нужно для сигнализации; свой сервер не нужен.
+  const sources = [
+    'https://esm.sh/@trystero-p2p/mqtt',
+    'https://esm.run/trystero'
+  ];
+  let joinRoom = null;
+  let source = '';
+  for (const url of sources) {
+    try {
+      const mod = await import(/* @vite-ignore */ url);
+      if (mod && typeof mod.joinRoom === 'function') {
+        joinRoom = mod.joinRoom;
+        source = url;
+        break;
+      }
+    } catch (err) {
+      console.warn('[ParrotFlap] не удалось загрузить', url, err && err.message);
+    }
+  }
+
+  // Отдельный MQTT-клиент — только для публичного «облака»:
+  // retained-топики со списком комнат и глобальными рекордами.
+  let mqttConnect = null;
+  try {
+    const mqtt = await import('https://esm.sh/mqtt@5');
+    mqttConnect = mqtt.connect || (mqtt.default && mqtt.default.connect) || null;
+  } catch (err) {
+    console.warn('[ParrotFlap] MQTT-облако недоступно', err && err.message);
+  }
+
+  if (typeof window.ParrotFlapBoot === 'function') {
+    window.ParrotFlapBoot(joinRoom, source, mqttConnect);
+  } else {
+    console.error('[ParrotFlap] game.js не загрузился');
+  }
+</script>
+</body>
+</html>
