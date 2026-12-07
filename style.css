@@ -242,6 +242,15 @@ button:disabled { opacity: 0.42; cursor: default; transform: none; }
   background: rgba(255, 255, 255, 0.05);
 }
 
+.install-btn {
+  color: var(--accent-2);
+  border-color: rgba(47, 212, 196, 0.5);
+  background: rgba(47, 212, 196, 0.12);
+  font-weight: 600;
+}
+
+.retry-row { margin: 0 0 12px; display: flex; gap: 6px; }
+
 .menu-actions { display: flex; flex-direction: column; gap: 10px; }
 
 .big-btn {

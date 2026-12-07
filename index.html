@@ -6,6 +6,13 @@
 <meta name="theme-color" content="#07171a">
 <meta name="description" content="Parrot Flap — браузерная дуэль на попугаях по P2P без сервера: предикция, интерполяция, rollback и измерение пинга.">
 <title>Parrot Flap — P2P-дуэль без границ</title>
+<link rel="manifest" href="manifest.webmanifest">
+<meta name="application-name" content="Parrot Flap">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Parrot Flap">
+<link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
 <link rel="stylesheet" href="style.css">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Crect width='100' height='100' rx='22' fill='%230b2b2c'/%3E%3Cellipse cx='52' cy='58' rx='26' ry='21' fill='%23e63946'/%3E%3Ccircle cx='66' cy='40' r='15' fill='%23e63946'/%3E%3Cpath d='M79 36 L95 42 L79 50 Z' fill='%23ffc93c'/%3E%3Ccircle cx='70' cy='36' r='3.4' fill='%2312181c'/%3E%3Cpath d='M36 58 Q22 46 16 66 Q30 70 40 66 Z' fill='%232a6fdb'/%3E%3C/svg%3E">
 </head>
@@ -73,6 +80,7 @@
 
         <div class="menu-bottom">
           <div class="mini-actions">
+            <button id="btn-install" class="chip-btn install-btn" type="button" hidden>Установить приложение</button>
             <button id="btn-settings" class="chip-btn" type="button">Настройки</button>
             <button id="btn-help" class="chip-btn" type="button">Как играть</button>
           </div>
@@ -275,6 +283,28 @@
 
 <audio id="bgm" src="sounds/music.wav" loop preload="auto"></audio>
 
+<script>
+  // Ловим beforeinstallprompt как можно раньше, чтобы не пропустить событие,
+  // пока грузятся ES-модули Trystero/MQTT.
+  window.__pfInstallPrompt = null;
+  window.addEventListener('beforeinstallprompt', function (e) {
+    e.preventDefault();
+    window.__pfInstallPrompt = e;
+    var b = document.getElementById('btn-install');
+    if (b) b.hidden = false;
+  });
+</script>
+<script>
+  // Service worker нужен для установки PWA и офлайн-запуска.
+  // На file:// он недоступен — там игра и без него работает.
+  if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost' || location.hostname === '127.0.0.1')) {
+    window.addEventListener('load', function () {
+      navigator.serviceWorker.register('./sw.js').catch(function (err) {
+        console.warn('[ParrotFlap] service worker:', err && err.message);
+      });
+    });
+  }
+</script>
 <script src="game.js"></script>
 <script type="module">
   // Trystero подключается с CDN. Пробуем несколько входных точек: публичные

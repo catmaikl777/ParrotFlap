@@ -1033,6 +1033,8 @@
       this.seq = 0;
       this.lastSeqSeen = -1;
       this.peerSamples = [];
+      this.gameBest = 0;
+      this.gameWins = 0;
 
       this.eventSeq = 0;
       this.pending = new Map();
@@ -1237,6 +1239,8 @@
         v: 1,
         nm: this.gameName || 'Попугай',
         sp: this.gameSpecies || 'ara',
+        bs: this.gameBest | 0,
+        w: this.gameWins | 0,
         ack: isAck ? 1 : 0
       });
     }
@@ -1247,6 +1251,8 @@
       if (this.peer) {
         this.peer.name = String(data.nm || 'Соперник').slice(0, 16);
         this.peer.species = SPECIES[data.sp] ? data.sp : 'grey';
+        this.peer.bestScore = Math.max(0, Number(data.bs) || 0);
+        this.peer.wins = Math.max(0, Number(data.w) || 0);
       }
       if (!data.ack) this.sendHello(true);
       if (!this.helloDone) {
@@ -1575,7 +1581,12 @@
      поэтому это дружеский рейтинг без античита, а не турнирная таблица. */
 
   const CLOUD_PREFIX = 'parrotflap/p2p/v1';
-  const CLOUD_BROKER = 'wss://broker.emqx.io:8084/mqtt';
+  // Публичные брокеры: при недоступности одного пробуем следующий.
+  const CLOUD_BROKERS = [
+    'wss://broker.emqx.io:8084/mqtt',
+    'wss://broker.hivemq.com:8884/mqtt',
+    'wss://public.cloud.shiftr.io'
+  ];
 
   class CloudService {
     constructor(game) {
@@ -1592,24 +1603,108 @@
       this.listeners = [];
       this.pid = this.loadPid();
       this.lastScorePublish = 0;
+      this.brokerIdx = 0;
+      this.watchdog = null;
+      this.republishTimer = null;
+      this.disconnectedAt = 0;
+      this.loadPeers();
     }
 
     loadPid() {
+      // ?fresh=1 — отдельная identity для второго окна на том же устройстве.
+      // sessionStorage живёт в пределах вкладки, поэтому два окна с этим
+      // параметром считаются разными игроками и в глобальной таблице.
+      const fresh = /(?:\?|&)fresh=1(?:&|$)/.test(location.search);
+      let store = null;
+      try {
+        store = fresh ? window.sessionStorage : window.localStorage;
+      } catch (err) {
+        store = null;
+      }
       let pid = '';
       try {
-        pid = localStorage.getItem('parrotflap.pid') || '';
+        pid = (store && store.getItem('parrotflap.pid')) || '';
       } catch (err) {
         pid = '';
       }
       if (!/^[a-z0-9]{6,24}$/.test(pid)) {
         pid = 'p' + Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-4);
         try {
-          localStorage.setItem('parrotflap.pid', pid);
+          if (store) store.setItem('parrotflap.pid', pid);
         } catch (err) {
           /* ignore */
         }
       }
       return pid;
+    }
+
+    loadPeers() {
+      const saved = loadJSON('parrotflap.peers.v1', {});
+      if (!saved || typeof saved !== 'object') return;
+      for (const id of Object.keys(saved)) {
+        const e = saved[id];
+        if (!e || typeof e !== 'object') continue;
+        this.scores.set(id, {
+          id,
+          name: String(e.name || 'Соперник').slice(0, 16),
+          score: Math.max(0, Number(e.score) || 0),
+          wins: Math.max(0, Number(e.wins) || 0),
+          at: Number(e.at) || 0,
+          species: SPECIES[e.species] ? e.species : 'ara',
+          peer: true
+        });
+      }
+    }
+
+    savePeers() {
+      const obj = {};
+      for (const [id, e] of this.scores) {
+        if (e.peer) {
+          obj[id] = {
+            name: e.name,
+            score: e.score,
+            wins: e.wins,
+            at: e.at,
+            species: e.species
+          };
+        }
+      }
+      saveJSON('parrotflap.peers.v1', obj);
+    }
+
+    // Счёт соперника, полученный по P2P (hello / PROFILE). Работает даже
+    // когда публичный MQTT-брокер недоступен.
+    addPeerProfile(peer) {
+      if (!peer || !peer.peerId) return;
+      const id = 'peer:' + peer.peerId;
+      const name = String(peer.name || 'Соперник').slice(0, 16);
+
+      // Оставляем одну запись на имя: peerId живёт только одну сессию.
+      for (const [oldId, e] of Array.from(this.scores)) {
+        if (e.peer && oldId !== id && e.name === name) this.scores.delete(oldId);
+      }
+
+      this.scores.set(id, {
+        id,
+        name,
+        score: Math.max(0, peer.bestScore | 0),
+        wins: Math.max(0, peer.wins | 0),
+        at: now(),
+        species: SPECIES[peer.species] ? peer.species : 'ara',
+        peer: true
+      });
+
+      // Не даём списку соперников расти бесконечно.
+      const peers = Array.from(this.scores)
+        .filter(([, e]) => e.peer)
+        .sort((a, b) => (a[1].at || 0) - (b[1].at || 0));
+      while (peers.length > 40) {
+        const [oldId] = peers.shift();
+        this.scores.delete(oldId);
+      }
+
+      this.savePeers();
+      this.emit();
     }
 
     init(connectFn) {
@@ -1623,12 +1718,37 @@
       this.pruneTimer = setInterval(() => this.prune(), 4000);
     }
 
+    teardownClient() {
+      if (this.watchdog) {
+        clearTimeout(this.watchdog);
+        this.watchdog = null;
+      }
+      if (this.republishTimer) {
+        clearInterval(this.republishTimer);
+        this.republishTimer = null;
+      }
+      if (this.client) {
+        const old = this.client;
+        this.client = null;
+        try {
+          old.end(true);
+        } catch (err) {
+          /* ignore */
+        }
+      }
+    }
+
     connect() {
       if (!this.connectFn) return;
+      this.teardownClient();
       this.state = 'connecting';
+      this.ready = false;
       this.emit();
+
+      const url = CLOUD_BROKERS[this.brokerIdx % CLOUD_BROKERS.length];
+      let client;
       try {
-        this.client = this.connectFn(CLOUD_BROKER, {
+        client = this.connectFn(url, {
           clientId: 'pf-' + this.pid + '-' + Math.random().toString(16).slice(2, 7),
           clean: true,
           keepalive: 30,
@@ -1640,39 +1760,75 @@
         this.emit();
         return;
       }
+      this.client = client;
 
-      const c = this.client;
-      c.on('connect', () => {
+      // Брокер не ответил за 14 секунд — пробуем следующий.
+      this.watchdog = setTimeout(() => {
+        if (!this.ready) {
+          this.brokerIdx++;
+          this.connect();
+        }
+      }, 14000);
+
+      client.on('connect', () => {
+        if (this.client !== client) return;
         this.ready = true;
         this.state = 'on';
+        this.disconnectedAt = 0;
+        if (this.watchdog) {
+          clearTimeout(this.watchdog);
+          this.watchdog = null;
+        }
         try {
-          c.subscribe(CLOUD_PREFIX + '/rooms/+', { qos: 0 });
-          c.subscribe(CLOUD_PREFIX + '/scores/+', { qos: 0 });
+          client.subscribe(CLOUD_PREFIX + '/rooms/+', { qos: 0 });
+          client.subscribe(CLOUD_PREFIX + '/scores/+', { qos: 0 });
         } catch (err) {
           /* ignore */
         }
-        if (this.myRoom) this.publishRoom();
-        this.publishScore(true);
+
+        // Даём сессии стабилизироваться и публикуем с QoS 1.
+        setTimeout(() => {
+          if (this.client !== client || !this.ready) return;
+          if (this.myRoom) this.publishRoom();
+          this.publishScore(true);
+        }, 700);
+
+        if (this.republishTimer) clearInterval(this.republishTimer);
+        this.republishTimer = setInterval(() => {
+          if (!this.ready) return;
+          this.publishScore(true);
+          if (this.myRoom) this.publishRoom();
+        }, 45000);
+
         this.emit();
       });
-      c.on('message', (topic, payload) => {
+
+      client.on('message', (topic, payload) => {
         try {
           this.onMessage(String(topic), payload ? payload.toString() : '');
         } catch (err) {
           /* ignore */
         }
       });
-      c.on('close', () => {
+      client.on('close', () => {
+        if (this.client !== client) return;
         this.ready = false;
+        this.disconnectedAt = now();
         this.state = this.state === 'off' ? 'off' : 'connecting';
         this.emit();
       });
-      c.on('offline', () => {
+      client.on('offline', () => {
+        if (this.client !== client) return;
         this.ready = false;
         this.state = 'connecting';
         this.emit();
       });
-      c.on('error', () => {});
+      client.on('error', () => {});
+    }
+
+    reconnect() {
+      this.brokerIdx++;
+      this.connect();
     }
 
     onMessage(topic, text) {
@@ -1723,6 +1879,12 @@
 
     prune() {
       const t = now();
+      if (!this.ready && this.disconnectedAt && t - this.disconnectedAt > 22000) {
+        this.disconnectedAt = 0;
+        this.brokerIdx++;
+        this.connect();
+        return;
+      }
       let changed = false;
       for (const [code, room] of this.rooms) {
         if (t - room.ts > 26000) {
@@ -1782,7 +1944,7 @@
           this.client.publish(
             CLOUD_PREFIX + '/rooms/' + this.myRoom.code,
             JSON.stringify({ c: this.myRoom.code, n: this.myRoom.name, m: this.myRoom.mode, t: ts, o: 1 }),
-            { qos: 0, retain: true }
+            { qos: 1, retain: true }
           );
         } catch (err) {
           /* ignore */
@@ -1827,6 +1989,12 @@
         at: entry.a,
         species: entry.sp
       });
+      // Держим hello-профиль в актуальном состоянии: его получают соперники
+      // по P2P даже без MQTT.
+      if (this.game.net) {
+        this.game.net.gameBest = entry.s;
+        this.game.net.gameWins = entry.w;
+      }
       const t = now();
       if (!force && t - this.lastScorePublish < 1200) {
         this.emit();
@@ -1835,7 +2003,14 @@
       this.lastScorePublish = t;
       if (this.ready && this.client) {
         try {
-          this.client.publish(CLOUD_PREFIX + '/scores/' + this.pid, JSON.stringify(entry), { qos: 0, retain: true });
+          this.client.publish(
+            CLOUD_PREFIX + '/scores/' + this.pid,
+            JSON.stringify(entry),
+            { qos: 1, retain: true },
+            err => {
+              if (err) this.disconnectedAt = now();
+            }
+          );
         } catch (err) {
           /* ignore */
         }
@@ -1844,7 +2019,16 @@
     }
 
     allScores() {
-      return Array.from(this.scores.values());
+      // Один и тот же игрок может прийти и по MQTT, и по P2P — склеиваем
+      // записи с одинаковым именем/счётом/победами.
+      const byKey = new Map();
+      for (const e of this.scores.values()) {
+        const key = (e.name || '') + '|' + e.score + '|' + e.wins;
+        const prev = byKey.get(key);
+        if (!prev) byKey.set(key, e);
+        else if (prev.peer && !e.peer) byKey.set(key, e);
+      }
+      return Array.from(byKey.values());
     }
 
     topScores(n = 10) {
@@ -2233,6 +2417,19 @@
         }
         content.appendChild(status);
 
+        if (cloud.state !== 'on') {
+          const retry = document.createElement('button');
+          retry.type = 'button';
+          retry.className = 'small ghost-btn';
+          retry.style.margin = '0 0 10px';
+          retry.textContent = 'Переподключить';
+          retry.addEventListener('click', () => {
+            cloud.reconnect();
+            this.renderLeaderboard();
+          });
+          content.appendChild(retry);
+        }
+
         const boards = [
           ['Топ по очкам', cloud.topScores(10), e => e.score + ' очков'],
           ['Топ по победам', cloud.topWins(10), e => e.wins + ' побед']
@@ -2462,6 +2659,7 @@
       this.lastHudPing = 0;
       this.frameBound = ts => this.frame(ts);
       this.raf = 0;
+      this.installPrompt = null;
 
       this.stars = [];
       this.makeStars();
@@ -2471,6 +2669,8 @@
 
     boot(joinRoom, source, mqttConnect) {
       this.net.attach(joinRoom, source);
+      this.net.gameBest = this.lb.soloBest;
+      this.net.gameWins = this.lb.data.session.wins;
       this.net.onStatus(s => this.onNetStatus(s));
       this.net.onPeerJoin(p => this.onPeerJoined(p));
       this.net.onPeerHello(p => this.onPeerHello(p));
@@ -2488,6 +2688,7 @@
       this.ui.syncSettings();
       this.ui.show('menu');
       this.bindUI();
+      this.setupInstall();
       this.resize();
 
       if (this.net.available) {
@@ -2609,6 +2810,8 @@
       on('#btn-lb-cancel', 'click', () => this.ui.showClearConfirm(false));
       on('#btn-lb-confirm', 'click', () => {
         this.lb.clear();
+        // Обнуляем и публичную запись, чтобы она исчезла из общего топа.
+        this.cloud.publishScore(true);
         this.ui.showClearConfirm(false);
         this.ui.renderLeaderboard();
         this.ui.toast('Рекорды удалены');
@@ -2659,6 +2862,66 @@
         if (!document.hidden) {
           this.lastFrame = performance.now();
           this.resize();
+        }
+      });
+    }
+
+    setupInstall() {
+      const btn = $('#btn-install');
+      if (!btn) return;
+
+      const standalone = window.matchMedia('(display-mode: standalone)').matches ||
+        window.navigator.standalone === true;
+      if (standalone) {
+        btn.hidden = true;
+        return;
+      }
+
+      const ios = /iphone|ipad|ipod/i.test(navigator.userAgent);
+      // Кнопку показываем на HTTPS/localhost — там установка вообще возможна,
+      // даже если браузер ещё не прислал beforeinstallprompt.
+      const installable = location.protocol === 'https:' ||
+        location.hostname === 'localhost' ||
+        location.hostname === '127.0.0.1';
+      if (ios || installable) btn.hidden = false;
+
+      if (window.__pfInstallPrompt) {
+        this.installPrompt = window.__pfInstallPrompt;
+        btn.hidden = false;
+      }
+
+      window.addEventListener('beforeinstallprompt', e => {
+        e.preventDefault();
+        this.installPrompt = e;
+        btn.hidden = false;
+      });
+
+      window.addEventListener('appinstalled', () => {
+        this.installPrompt = null;
+        btn.hidden = true;
+        this.ui.toast('Приложение установлено');
+      });
+
+      btn.addEventListener('click', async () => {
+        this.audio.ensure();
+        if (this.installPrompt) {
+          const ev = this.installPrompt;
+          this.installPrompt = null;
+          try {
+            ev.prompt();
+            await ev.userChoice;
+          } catch (err) {
+            /* пользователь закрыл окно */
+          }
+          btn.hidden = true;
+          return;
+        }
+        if (ios) {
+          this.ui.toast('Safari: «Поделиться» → «На экран Домой»', 5200);
+        } else if (!window.isSecureContext) {
+          this.ui.toast('Установка доступна только по HTTPS', 4000);
+        } else {
+          this.ui.toast('Меню браузера → «Установить приложение»', 4500);
         }
       });
     }
@@ -3037,6 +3300,12 @@
       const record = this.me.score > bestBefore && this.me.score > 0;
       this.lb.addSolo(this.me.score, this.me.species);
       this.cloud.publishScore();
+      if (this.net.peer) {
+        this.net.sendEvent('PROFILE', {
+          bs: this.lb.soloBest,
+          w: this.lb.data.session.wins
+        });
+      }
 
       this.state = STATE.ROUND;
       if (record) this.audio.win();
@@ -3115,6 +3384,12 @@
         mode: this.netMode
       });
       this.cloud.publishScore();
+      if (this.net.peer) {
+        this.net.sendEvent('PROFILE', {
+          bs: this.lb.soloBest,
+          w: this.lb.data.session.wins
+        });
+      }
 
       if (winner === 'me') this.audio.win();
       else if (winner === 'peer') this.audio.lose();
@@ -3244,6 +3519,7 @@
     onPeerHello(peer) {
       if (peer && peer.name) this.ui.showLobbyPeer(peer, this.net.isHost());
       this.isHost = this.net.isHost();
+      if (peer) this.cloud.addPeerProfile(peer);
     }
 
     onPeerStatePacket(sample, raw) {
@@ -3299,6 +3575,15 @@
         if (w === 'host') w = 'peer';
         else if (w === 'guest') w = 'me';
         this.applyRoundResult(w, ev.diff || 0);
+        return;
+      }
+
+      if (ev.type === 'PROFILE') {
+        if (this.net.peer) {
+          this.net.peer.bestScore = Math.max(0, Number(ev.bs) || 0);
+          this.net.peer.wins = Math.max(0, Number(ev.w) || 0);
+          this.cloud.addPeerProfile(this.net.peer);
+        }
         return;
       }
 
