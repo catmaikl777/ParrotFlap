@@ -72,6 +72,11 @@
     }
   }
 
+  // Единая дата для «Вызова дня» — UTC, чтобы seed совпадал у всех.
+  function todayUTC() {
+    return new Date().toISOString().slice(0, 10);
+  }
+
   function formatDate(ts) {
     try {
       return new Date(ts).toLocaleDateString('ru-RU', {
@@ -374,6 +379,9 @@
       if (!Array.isArray(this.data.duels)) this.data.duels = [];
       if (!Array.isArray(this.data.history)) this.data.history = [];
       if (!Array.isArray(this.data.streaks)) this.data.streaks = [];
+      if (!this.data.daily || typeof this.data.daily !== 'object' || Array.isArray(this.data.daily)) {
+        this.data.daily = {};
+      }
       if (!this.data.session) this.data.session = {
         soloRuns: 0, duels: 0, wins: 0, best: 0, streak: 0, bestStreak: 0
       };
@@ -447,6 +455,7 @@
         duels: [],
         history: [],
         streaks: [],
+        daily: {},
         session: { soloRuns: 0, duels: 0, wins: 0, best: 0, streak: 0, bestStreak: 0 }
       };
       this.newId = null;
@@ -467,6 +476,23 @@
 
     topStreaks(n = 10) {
       return this.data.streaks.slice(0, n);
+    }
+
+    addDaily(date, score) {
+      const cur = this.data.daily[date] || 0;
+      if (score > cur) this.data.daily[date] = score;
+      const keys = Object.keys(this.data.daily).sort();
+      while (keys.length > 14) delete this.data.daily[keys.shift()];
+      this.save();
+    }
+
+    dailyBest(date) {
+      return this.data.daily[date] || 0;
+    }
+
+    dailyInfo() {
+      const t = todayUTC();
+      return { t, s: this.dailyBest(t) };
     }
   }
 
@@ -1588,6 +1614,11 @@
     'wss://public.cloud.shiftr.io'
   ];
 
+  // Общая база рейтинга: один узел на всех игроков. Пишем только свою запись
+  // /lb/<pid>, читаем весь /lb. Правила проверяют формат на стороне Firebase.
+  const FB_URL = 'https://parrotflap-lb-default-rtdb.europe-west1.firebasedatabase.app';
+  const FB_SYNC_MS = 25000;
+
   class CloudService {
     constructor(game) {
       this.game = game;
@@ -1607,6 +1638,10 @@
       this.watchdog = null;
       this.republishTimer = null;
       this.disconnectedAt = 0;
+      this.fbReady = false;
+      this.fbTimer = null;
+      this.fbLastPush = 0;
+      this.fbLastPull = 0;
       this.loadPeers();
     }
 
@@ -1709,6 +1744,7 @@
 
     init(connectFn) {
       this.connectFn = typeof connectFn === 'function' ? connectFn : null;
+      this.fbInit();
       if (!this.connectFn) {
         this.state = 'off';
         this.emit();
@@ -1716,6 +1752,86 @@
       }
       this.connect();
       this.pruneTimer = setInterval(() => this.prune(), 4000);
+    }
+
+    /* --- общая база (Firebase Realtime Database, REST) --- */
+
+    // Общий рейтинг доступен, если жива хотя бы одна из двух опор:
+    // Firebase (единая база) или публичный MQTT.
+    get online() {
+      return this.fbReady || this.state === 'on';
+    }
+
+    fbInit() {
+      if (!FB_URL) return;
+      this.fbPull(true);
+      if (this.fbTimer) clearInterval(this.fbTimer);
+      this.fbTimer = setInterval(() => this.fbPull(), FB_SYNC_MS);
+      document.addEventListener('visibilitychange', () => {
+        if (!document.hidden) this.fbPull();
+      });
+    }
+
+    async fbPull(force) {
+      if (document.hidden && !force) return;
+      const t = now();
+      if (!force && t - this.fbLastPull < 8000) return;
+      this.fbLastPull = t;
+      try {
+        const res = await fetch(FB_URL + '/lb.json', { cache: 'no-store' });
+        if (!res.ok) throw new Error('http ' + res.status);
+        const data = await res.json();
+        this.fbReady = true;
+        if (data && typeof data === 'object') {
+          for (const id of Object.keys(data)) this.fbApply(id, data[id]);
+        }
+        this.emit();
+      } catch (err) {
+        this.fbReady = false;
+      }
+    }
+
+    fbApply(id, raw) {
+      if (!raw || typeof raw !== 'object') return;
+      const at = Number(raw.t) || 0;
+      const prev = this.scores.get(id);
+      if (prev && prev.at > at) return;
+      this.scores.set(id, {
+        id,
+        name: String(raw.n || 'Попугай').slice(0, 24),
+        score: Math.max(0, Number(raw.s) || 0),
+        wins: Math.max(0, Number(raw.w) || 0),
+        at,
+        species: prev && SPECIES[prev.species] ? prev.species : 'ara',
+        daily: raw.d && typeof raw.d === 'object'
+          ? { t: String(raw.d.t || ''), s: Math.max(0, Number(raw.d.s) || 0) }
+          : null,
+        remote: true
+      });
+    }
+
+    fbPush(force) {
+      if (!FB_URL) return;
+      const t = now();
+      if (!force && t - this.fbLastPush < 3000) return;
+      this.fbLastPush = t;
+      const lb = this.game.lb;
+      const body = JSON.stringify({
+        n: (this.game.settings.name || 'Попугай').slice(0, 24),
+        s: lb.soloBest,
+        w: lb.data.session.wins,
+        t,
+        d: lb.dailyInfo()
+      });
+      fetch(FB_URL + '/lb/' + this.pid + '.json', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body
+      }).then(res => {
+        this.fbReady = res.ok;
+      }).catch(() => {
+        this.fbReady = false;
+      });
     }
 
     teardownClient() {
@@ -1855,14 +1971,14 @@
         if (d.c !== id) return;
         const ts = Number(d.t) || 0;
         if (!ts) return;
-        this.rooms.set(id, {
+        this.addRoom({
           code: id,
           name: String(d.n || 'Игрок').slice(0, 16),
           mode: String(d.m || 'last'),
           ts,
-          open: d.o !== 0
+          open: d.o !== 0,
+          viaLobby: false
         });
-        this.emit();
       } else if (kind === 'scores') {
         if (d.i !== id) return;
         this.scores.set(id, {
@@ -1871,7 +1987,10 @@
           score: Math.max(0, Math.min(999999, Number(d.s) || 0)),
           wins: Math.max(0, Math.min(99999, Number(d.w) || 0)),
           at: Number(d.a) || 0,
-          species: SPECIES[d.sp] ? d.sp : 'ara'
+          species: SPECIES[d.sp] ? d.sp : 'ara',
+          daily: d.d && typeof d.d === 'object'
+            ? { t: String(d.d.t || ''), s: Math.max(0, Number(d.d.s) || 0) }
+            : null
         });
         this.emit();
       }
@@ -1909,11 +2028,36 @@
       this.listeners.push(fn);
     }
 
+    addRoom(room) {
+      if (!room || !room.code) return;
+      const prev = this.rooms.get(room.code);
+      if (prev && (prev.ts || 0) > (room.ts || 0)) return;
+      this.rooms.set(room.code, Object.assign({}, prev, room));
+      this.emit();
+    }
+
+    removeRoom(code, force) {
+      if (!code) return;
+      if (this.rooms.delete(code) || force) this.emit();
+    }
+
+    addLobbyScore(entry) {
+      if (!entry || !entry.id || entry.id === this.pid) return;
+      this.scores.set(entry.id, entry);
+      this.emit();
+    }
+
     roomList() {
       const t = now();
       const mine = this.myRoom ? this.myRoom.code : '';
       return Array.from(this.rooms.values())
-        .filter(r => r.open && t - r.ts < 26000 && r.code !== mine)
+        .filter(r => {
+          if (!r.open || r.code === mine) return false;
+          // комнаты из Trystero-лобби обновляются каждые 4 с,
+          // из MQTT — реже, поэтому и TTL разный
+          const ttl = r.viaLobby ? 12000 : 26000;
+          return t - r.ts < ttl;
+        })
         .sort((a, b) => b.ts - a.ts)
         .slice(0, 8);
     }
@@ -1963,6 +2107,7 @@
             /* ignore */
           }
         }
+        if (this.game.lobby) this.game.lobby.sendClose(code);
         this.rooms.delete(code);
       }
       this.myRoom = null;
@@ -1979,7 +2124,8 @@
         s: lb.soloBest,
         w: lb.data.session.wins,
         a: now(),
-        sp: this.game.settings.species
+        sp: this.game.settings.species,
+        d: lb.dailyInfo()
       };
       this.scores.set(this.pid, {
         id: this.pid,
@@ -1987,7 +2133,8 @@
         score: entry.s,
         wins: entry.w,
         at: entry.a,
-        species: entry.sp
+        species: entry.sp,
+        daily: entry.d
       });
       // Держим hello-профиль в актуальном состоянии: его получают соперники
       // по P2P даже без MQTT.
@@ -2015,6 +2162,8 @@
           /* ignore */
         }
       }
+      if (this.game.lobby) this.game.lobby.sendProfile();
+      this.fbPush(force);
       this.emit();
     }
 
@@ -2028,7 +2177,20 @@
         if (!prev) byKey.set(key, e);
         else if (prev.peer && !e.peer) byKey.set(key, e);
       }
-      return Array.from(byKey.values());
+      const list = Array.from(byKey.values());
+
+      // Одно имя у разных устройств — разводим коротким хвостом id,
+      // иначе в общей таблице «Попугай» повторяется несколько раз.
+      const seen = new Map();
+      for (const e of list) seen.set(e.name, (seen.get(e.name) || 0) + 1);
+      for (const e of list) {
+        if (seen.get(e.name) > 1) {
+          e.label = e.name + ' ·' + String(e.id).slice(-3).toUpperCase();
+        } else {
+          e.label = e.name;
+        }
+      }
+      return list;
     }
 
     topScores(n = 10) {
@@ -2043,6 +2205,173 @@
         .filter(e => e.wins > 0)
         .sort((a, b) => b.wins - a.wins || b.score - a.score)
         .slice(0, n);
+    }
+
+    topDaily(date, n = 10) {
+      return this.allScores()
+        .filter(e => e.daily && e.daily.t === date && e.daily.s > 0)
+        .sort((a, b) => b.daily.s - a.daily.s)
+        .slice(0, n);
+    }
+  }
+
+  /* ======================== глобальное лобби =====================
+     Отдельная Trystero-комната «world», в которой все онлайн-игроки
+     обмениваются анонсами своих комнат и профилями. В отличие от MQTT,
+     это тот же транспорт, что и у дуэлей, поэтому список комнат и
+     глобальные записи работают даже когда публичный брокер молчит. */
+
+  class LobbyService {
+    constructor(game) {
+      this.game = game;
+      this.joinRoomFn = null;
+      this.room = null;
+      this.act = null;
+      this.state = 'off';
+      this.timer = null;
+      this.retryTimer = null;
+      this.peers = 0;
+      this.counter = 0;
+    }
+
+    init(joinRoom) {
+      this.joinRoomFn = typeof joinRoom === 'function' ? joinRoom : null;
+      if (!this.joinRoomFn) return;
+      this.join();
+    }
+
+    async join() {
+      if (!this.joinRoomFn || this.room) return;
+      try {
+        const room = this.joinRoomFn({ appId: 'parrotflap.p2p.duel.lobby.v1' }, 'world');
+        this.room = room;
+        this.act = room.makeAction('pf-lobby');
+        this.act.onMessage(data => this.onMessage(data));
+
+        room.onPeerJoin(() => {
+          this.peers = Object.keys(room.getPeers()).length;
+          this.game.onLobbyPeers(this.peers);
+          this.sendAll(true);
+        });
+        room.onPeerLeave(() => {
+          this.peers = Object.keys(room.getPeers()).length;
+          this.game.onLobbyPeers(this.peers);
+        });
+        room.onError(() => {});
+
+        this.state = 'on';
+        if (this.timer) clearInterval(this.timer);
+        this.timer = setInterval(() => this.tick(), 4000);
+        this.sendAll(true);
+      } catch (err) {
+        this.state = 'error';
+        if (err && err.message) console.warn('[ParrotFlap] lobby:', err.message);
+        if (!this.retryTimer) {
+          this.retryTimer = setTimeout(() => {
+            this.retryTimer = null;
+            this.room = null;
+            this.join();
+          }, 15000);
+        }
+      }
+    }
+
+    onMessage(data) {
+      if (!data || typeof data !== 'object') return;
+      const cloud = this.game.cloud;
+
+      if (data.k === 'r' && data.c) {
+        const code = String(data.c).toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 8);
+        if (!code) return;
+        if (data.closed) {
+          cloud.removeRoom(code, true);
+          return;
+        }
+        cloud.addRoom({
+          code,
+          name: String(data.n || 'Игрок').slice(0, 16),
+          mode: MODE_NAMES[data.m] ? data.m : 'last',
+          ts: Date.now(),
+          open: true,
+          viaLobby: true
+        });
+        return;
+      }
+
+      if (data.k === 'p' && data.i) {
+        cloud.addLobbyScore({
+          id: String(data.i).slice(0, 32),
+          name: String(data.n || 'Попугай').slice(0, 16),
+          score: Math.max(0, Math.min(999999, Number(data.s) || 0)),
+          wins: Math.max(0, Math.min(99999, Number(data.w) || 0)),
+          at: Date.now(),
+          species: SPECIES[data.sp] ? data.sp : 'ara',
+          daily: data.d && typeof data.d === 'object'
+            ? { t: String(data.d.t || ''), s: Math.max(0, Number(data.d.s) || 0) }
+            : null
+        });
+      }
+    }
+
+    tick() {
+      if (!this.room) return;
+      const cloud = this.game.cloud;
+      if (cloud.myRoom) {
+        this.send({
+          k: 'r',
+          c: cloud.myRoom.code,
+          n: cloud.myRoom.name || 'Хост',
+          m: cloud.myRoom.mode || 'last',
+          t: Date.now()
+        });
+      }
+      this.counter++;
+      if (this.counter % 3 === 0) this.sendProfile();
+    }
+
+    sendProfile() {
+      if (!this.room) return;
+      const g = this.game;
+      const daily = g.lb.dailyInfo();
+      this.send({
+        k: 'p',
+        i: g.cloud.pid,
+        n: g.settings.name || 'Попугай',
+        s: g.lb.soloBest,
+        w: g.lb.data.session.wins,
+        sp: g.settings.species,
+        d: daily
+      });
+    }
+
+    sendAll(force) {
+      if (!this.room) return;
+      const cloud = this.game.cloud;
+      if (cloud.myRoom) {
+        this.send({
+          k: 'r',
+          c: cloud.myRoom.code,
+          n: cloud.myRoom.name || 'Хост',
+          m: cloud.myRoom.mode || 'last',
+          t: Date.now()
+        });
+      }
+      if (force) this.sendProfile();
+    }
+
+    sendClose(code) {
+      if (!this.room || !code) return;
+      this.send({ k: 'r', c: code, closed: 1 });
+    }
+
+    send(data) {
+      if (!this.act) return;
+      try {
+        const p = this.act.send(data);
+        if (p && typeof p.catch === 'function') p.catch(() => {});
+      } catch (err) {
+        /* ignore */
+      }
     }
   }
 
@@ -2100,6 +2429,7 @@
         lbConfirm: $('#lb-confirm'),
         sessionStats: $('#session-stats'),
         roomList: $('#room-list'),
+        online: $('#lobby-online'),
         setTheme: $('#set-theme'),
         setSound: $('#set-sound'),
         setSpecies: $('#set-species'),
@@ -2136,13 +2466,17 @@
       if (!me) return;
 
       this.el.scoreMe.textContent = me.score;
-      this.el.scoreOpp.textContent = g.mode === 'solo'
-        ? g.lb.soloBest
-        : (g.peerVisScore | 0);
+      if (g.mode === 'solo') this.el.scoreOpp.textContent = g.lb.soloBest;
+      else if (g.mode === 'daily') this.el.scoreOpp.textContent = g.lb.dailyBest(todayUTC());
+      else this.el.scoreOpp.textContent = g.peerVisScore | 0;
 
       if (g.mode === 'solo') {
         this.el.oppName.textContent = 'Рекорд';
         this.el.roundLabel.textContent = 'Тренировка';
+        this.el.series.textContent = '—';
+      } else if (g.mode === 'daily') {
+        this.el.oppName.textContent = 'Сегодня';
+        this.el.roundLabel.textContent = 'Вызов дня';
         this.el.series.textContent = '—';
       } else {
         this.el.oppName.textContent = (g.net.peer && g.net.peer.name) || 'Соперник';
@@ -2164,7 +2498,7 @@
 
       this.el.rollback.textContent = 'RB ' + g.rollbackCount;
       this.el.rollback.classList.toggle('on', g.rollbackFlash > 0);
-      this.el.net.hidden = g.mode === 'solo';
+      this.el.net.hidden = g.mode !== 'online';
     }
 
     bump(side) {
@@ -2253,6 +2587,11 @@
     hideLobbyPeer() {
       this.el.lobbyPeer.hidden = true;
       this.el.btnStart.hidden = true;
+    }
+
+    setOnlineCount(n) {
+      if (!this.el.online) return;
+      this.el.online.textContent = n > 0 ? 'в сети: ' + (n + 1) : '';
     }
 
     renderRooms(list, state) {
@@ -2406,18 +2745,18 @@
       } else if (lb.tab === 'global') {
         const cloud = this.game.cloud;
         const status = document.createElement('div');
-        status.className = 'global-status' + (cloud.state === 'on' ? '' : ' bad');
-        if (cloud.state === 'on') {
+        status.className = 'global-status' + (cloud.online ? '' : ' bad');
+        if (cloud.online) {
           const active = cloud.allScores().filter(e => e.score > 0 || e.wins > 0).length;
-          status.textContent = 'Публичный рейтинг подключён. Игроков в таблице: ' + active + '. Обновляется автоматически.';
+          status.textContent = 'Общая таблица подключена. Игроков: ' + active + '. Обновляется автоматически.';
         } else if (cloud.state === 'connecting') {
-          status.textContent = 'Подключаюсь к публичному рейтингу…';
+          status.textContent = 'Подключаюсь к общему рейтингу…';
         } else {
-          status.textContent = 'Публичный рейтинг недоступен. Локальные рекорды сохраняются.';
+          status.textContent = 'Общий рейтинг недоступен. Локальные рекорды сохраняются.';
         }
         content.appendChild(status);
 
-        if (cloud.state !== 'on') {
+        if (!cloud.online) {
           const retry = document.createElement('button');
           retry.type = 'button';
           retry.className = 'small ghost-btn';
@@ -2425,6 +2764,7 @@
           retry.textContent = 'Переподключить';
           retry.addEventListener('click', () => {
             cloud.reconnect();
+            cloud.fbPull(true);
             this.renderLeaderboard();
           });
           content.appendChild(retry);
@@ -2448,7 +2788,7 @@
           list.forEach((e, i) => {
             const row = this.lbRow(
               i + 1,
-              e.name + (e.id === cloud.pid ? ' (ты)' : ''),
+              (e.label || e.name) + (e.id === cloud.pid ? ' (ты)' : ''),
               formatDate(e.at),
               valueOf(e),
               e.id
@@ -2458,6 +2798,31 @@
           });
           content.appendChild(ul);
         }
+        const today = todayUTC();
+        const dailyList = cloud.topDaily(today, 10);
+        const dh = document.createElement('div');
+        dh.className = 'global-section';
+        dh.textContent = 'Вызов дня · ' + today + ' UTC';
+        content.appendChild(dh);
+        if (!dailyList.length) {
+          content.appendChild(this.emptyBlock('Сегодня вызов дня ещё никто не прошёл. Будь первым.'));
+        } else {
+          const ul = document.createElement('ul');
+          ul.className = 'lb-list';
+          dailyList.forEach((e, i) => {
+            const row = this.lbRow(
+              i + 1,
+              (e.label || e.name) + (e.id === cloud.pid ? ' (ты)' : ''),
+              formatDate(e.at),
+              e.daily.s + ' очков',
+              e.id + ':daily'
+            );
+            if (e.id === cloud.pid) row.classList.add('is-me');
+            ul.appendChild(row);
+          });
+          content.appendChild(ul);
+        }
+
         const note = document.createElement('p');
         note.className = 'fineprint';
         note.textContent = 'Публичный канал без античита: запись может отправить любой игрок.';
@@ -2603,6 +2968,7 @@
       this.lb = new Leaderboard();
       this.net = new NetworkManager();
       this.cloud = new CloudService(this);
+      this.lobby = new LobbyService(this);
       this.net.gameName = this.settings.name || 'Попугай';
       this.net.gameSpecies = this.settings.species;
       this.ui = new UIManager(this);
@@ -2683,12 +3049,14 @@
 
       this.cloud.init(mqttConnect);
       this.cloud.onChange(() => this.onCloudChange());
+      this.lobby.init(joinRoom);
 
       this.applyTheme();
       this.ui.syncSettings();
       this.ui.show('menu');
       this.bindUI();
       this.setupInstall();
+      this.updateDailyLabel();
       this.resize();
 
       if (this.net.available) {
@@ -2719,7 +3087,8 @@
         if (el) el.addEventListener(ev, fn);
       };
 
-      on('#btn-solo', 'click', () => this.startSolo());
+      on('#btn-solo', 'click', () => this.startSolo(false));
+      on('#btn-daily', 'click', () => this.startSolo(true));
       on('#btn-online', 'click', () => this.openLobby());
       on('#btn-leaderboard', 'click', () => this.openLeaderboard());
       on('#btn-settings', 'click', () => this.openSettings());
@@ -2766,8 +3135,9 @@
         this.copyText(code);
       });
       on('#btn-refresh-rooms', 'click', () => {
-        this.ui.renderRooms(this.cloud.roomList(), this.cloud.state);
-        this.ui.toast(this.cloud.state === 'on' ? 'Список комнат обновлён' : 'Список комнат недоступен');
+        const list = this.cloud.roomList();
+        this.ui.renderRooms(list, this.roomsState());
+        this.ui.toast(list.length ? 'Комнат в списке: ' + list.length : 'Открытых комнат пока нет');
       });
       const roomList = $('#room-list');
       if (roomList) {
@@ -2812,6 +3182,7 @@
         this.lb.clear();
         // Обнуляем и публичную запись, чтобы она исчезла из общего топа.
         this.cloud.publishScore(true);
+        this.updateDailyLabel();
         this.ui.showClearConfirm(false);
         this.ui.renderLeaderboard();
         this.ui.toast('Рекорды удалены');
@@ -3010,7 +3381,7 @@
       }
       const input = $('#room-code');
       if (input) input.value = '';
-      this.ui.renderRooms(this.cloud.roomList(), this.cloud.state);
+      this.ui.renderRooms(this.cloud.roomList(), this.roomsState());
     }
 
     openLeaderboard() {
@@ -3018,6 +3389,7 @@
       this.ui.show('leaderboard');
       this.ui.showClearConfirm(false);
       this.ui.setLeaderboardTab(this.lb.tab || 'solo');
+      this.cloud.fbPull(true);
     }
 
     openSettings() {
@@ -3044,6 +3416,7 @@
       this.ui.hideCountdown();
       this.ui.hideBanner();
       this.ui.show('menu');
+      this.updateDailyLabel();
       this.particles.reset();
       this.me.reset(0);
       this.pipeField = new PipeField(hashString('menu-' + (Math.random() * 1e9)));
@@ -3109,6 +3482,8 @@
           name: this.settings.name || 'Хост',
           mode: this.netMode
         });
+        // Немедленный анонс в глобальном Trystero-лобби.
+        this.lobby.sendAll(true);
         if (this.lobbyTimer) clearTimeout(this.lobbyTimer);
         this.lobbyTimer = setTimeout(() => {
           if (this.state === STATE.LOBBY && !this.net.peer) {
@@ -3205,10 +3580,12 @@
       this.audio.ensure();
     }
 
-    startSolo() {
+    startSolo(daily) {
+      const isDaily = daily === true;
       this.audio.ensure();
       this.audio.startMusic();
-      this.mode = 'solo';
+      this.mode = isDaily ? 'daily' : 'solo';
+      this.dailyDate = todayUTC();
       this.round = 1;
       this.seriesId = '';
       this.myDeath = null;
@@ -3216,7 +3593,10 @@
       this.resolveAt = 0;
       this.roundApplied = false;
 
-      this.pipeField = new PipeField((Math.random() * 4294967295) >>> 0);
+      // Вызов дня: одинаковый seed для всех игроков (UTC-дата).
+      this.pipeField = new PipeField(isDaily
+        ? hashString('daily|' + this.dailyDate)
+        : (Math.random() * 4294967295) >>> 0);
       this.me.species = this.settings.species;
       this.me.reset(0);
       this.particles.reset();
@@ -3232,7 +3612,7 @@
       this.roundStartMs = now() + 1600;
       this.ui.show(null);
       this.ui.showHud(true);
-      this.ui.setCountdown(2, 'тренировка');
+      this.ui.setCountdown(2, isDaily ? 'вызов дня' : 'тренировка');
       this.ui.showHint('Тап или пробел — взмах');
       this.audio.ensure();
     }
@@ -3279,7 +3659,7 @@
       const s = SPECIES[this.me.species] || SPECIES.ara;
       this.particles.crash(BIRD_X, this.me.y, s.body);
 
-      if (this.mode === 'solo') {
+      if (this.mode === 'solo' || this.mode === 'daily') {
         this.finishSolo();
         return;
       }
@@ -3296,9 +3676,24 @@
     }
 
     finishSolo() {
-      const bestBefore = this.lb.soloBest;
-      const record = this.me.score > bestBefore && this.me.score > 0;
-      this.lb.addSolo(this.me.score, this.me.species);
+      const isDaily = this.mode === 'daily';
+      const date = this.dailyDate || todayUTC();
+      let bestBefore;
+      let best;
+      let record;
+
+      if (isDaily) {
+        bestBefore = this.lb.dailyBest(date);
+        record = this.me.score > bestBefore && this.me.score > 0;
+        this.lb.addDaily(date, this.me.score);
+        best = this.lb.dailyBest(date);
+      } else {
+        bestBefore = this.lb.soloBest;
+        record = this.me.score > bestBefore && this.me.score > 0;
+        this.lb.addSolo(this.me.score, this.me.species);
+        best = this.lb.soloBest;
+      }
+
       this.cloud.publishScore();
       if (this.net.peer) {
         this.net.sendEvent('PROFILE', {
@@ -3313,17 +3708,31 @@
 
       this.ui.showHud(false);
       this.ui.showRound({
-        kicker: 'Тренировка',
-        title: record ? 'Новый рекорд!' : 'Полёт окончен',
+        kicker: isDaily ? 'Вызов дня · ' + date + ' UTC' : 'Тренировка',
+        title: record
+          ? (isDaily ? 'Новый рекорд дня!' : 'Новый рекорд!')
+          : (isDaily ? 'Вызов дня пройден' : 'Полёт окончен'),
         tone: record ? 'win' : '',
-        sub: record ? 'Рекорд обновлён: ' + this.lb.soloBest + ' очков' : 'Лучший результат: ' + this.lb.soloBest + ' очков',
+        sub: isDaily
+          ? (record ? 'Сегодняшний рекорд обновлён' : 'Лучший результат дня: ' + best + ' очков')
+          : (record ? 'Рекорд обновлён: ' + best + ' очков' : 'Лучший результат: ' + best + ' очков'),
         me: this.me.score,
-        opp: this.lb.soloBest,
-        oppLabel: 'Рекорд',
+        opp: best,
+        oppLabel: isDaily ? 'Сегодня' : 'Рекорд',
         rematchLabel: 'Ещё раз',
-        status: this.lb.data.session.soloRuns + '-й забег',
+        status: isDaily ? 'Одинаковый seed у всех игроков' : this.lb.data.session.soloRuns + '-й забег',
         pips: null
       });
+      this.updateDailyLabel();
+    }
+
+    updateDailyLabel() {
+      const el = $('#daily-sub');
+      if (!el) return;
+      const best = this.lb.dailyBest(todayUTC());
+      el.textContent = best > 0
+        ? 'сегодня: ' + best + ' очков · общий seed'
+        : 'общий seed для всех · попробуй';
     }
 
     checkRoundEnd() {
@@ -3445,8 +3854,8 @@
     }
 
     rematch() {
-      if (this.mode === 'solo') {
-        this.startSolo();
+      if (this.mode === 'solo' || this.mode === 'daily') {
+        this.startSolo(this.mode === 'daily');
         return;
       }
       if (this.readyMe) return;
@@ -3458,8 +3867,8 @@
     }
 
     newMatch() {
-      if (this.mode === 'solo') {
-        this.startSolo();
+      if (this.mode === 'solo' || this.mode === 'daily') {
+        this.startSolo(this.mode === 'daily');
         return;
       }
       this.wantNewMatch = true;
@@ -3482,12 +3891,29 @@
 
     /* ---------------------- сетевые события -------------------- */
 
+    // Комнаты приходят и из MQTT, и из глобального лобби — список живой,
+    // если работает хотя бы один канал.
+    roomsState() {
+      if (this.cloud.state === 'on') return 'on';
+      if (this.lobby && this.lobby.state === 'on') return 'on';
+      if (this.cloud.state === 'connecting') return 'connecting';
+      return 'off';
+    }
+
     onCloudChange() {
       if (this.ui.current === 'lobby') {
-        this.ui.renderRooms(this.cloud.roomList(), this.cloud.state);
+        this.ui.renderRooms(this.cloud.roomList(), this.roomsState());
       }
       if (this.ui.current === 'leaderboard' && this.lb.tab === 'global') {
         this.ui.renderLeaderboard();
+      }
+    }
+
+    onLobbyPeers(count) {
+      this.lobbyPeers = count;
+      this.ui.setOnlineCount(count);
+      if (this.ui.current === 'lobby') {
+        this.ui.renderRooms(this.cloud.roomList(), this.roomsState());
       }
     }
 

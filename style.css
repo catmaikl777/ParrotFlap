@@ -861,6 +861,13 @@ html[data-theme="light"] .tabs { background: rgba(14, 92, 84, 0.07); }
 
 .rooms-head .label { margin: 0; }
 
+.online-count {
+  margin-left: auto;
+  font-size: 10px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
 .rooms-head .icon-btn {
   min-width: 34px;
   padding: 4px 8px;

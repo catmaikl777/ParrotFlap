@@ -68,6 +68,10 @@
             <span class="big-btn-title">Тренировка</span>
             <span class="big-btn-sub">личный рекорд</span>
           </button>
+          <button id="btn-daily" class="big-btn" type="button">
+            <span class="big-btn-title">Вызов дня</span>
+            <span class="big-btn-sub" id="daily-sub">общий seed для всех</span>
+          </button>
           <button id="btn-online" class="big-btn" type="button">
             <span class="big-btn-title">Онлайн-дуэль</span>
             <span class="big-btn-sub">по коду комнаты, без сервера</span>
@@ -129,6 +133,7 @@
         <div class="rooms-block">
           <div class="rooms-head">
             <span class="label">Открытые комнаты</span>
+            <span id="lobby-online" class="online-count"></span>
             <button id="btn-refresh-rooms" class="icon-btn" type="button" title="Обновить список">⟳</button>
           </div>
           <div id="room-list" class="room-list">

@@ -2,7 +2,7 @@
    Кэширует оболочку игры, чтобы приложение ставилось как PWA и запускалось
    офлайн. Данные сети (WebRTC/MQTT) не кэшируются. */
 
-const VERSION = 'parrotflap-v2';
+const VERSION = 'parrotflap-v4';
 const ASSETS = [
   './',
   './index.html',
@@ -58,7 +58,29 @@ self.addEventListener('fetch', event => {
     return;
   }
 
-  // Статика: сначала кэш, фоном обновляем.
+  const volatile = req.destination === 'script' ||
+    req.destination === 'style' ||
+    req.destination === 'document' ||
+    req.destination === 'worker' ||
+    /\.(?:js|css|html|webmanifest)$/i.test(url.pathname);
+
+  // Код и разметка: сеть в приоритете, при офлайне — кэш.
+  if (volatile) {
+    event.respondWith(
+      fetch(req)
+        .then(res => {
+          if (res && res.ok) {
+            const copy = res.clone();
+            caches.open(VERSION).then(c => c.put(req, copy)).catch(() => {});
+          }
+          return res;
+        })
+        .catch(() => caches.match(req).then(hit => hit || caches.match('./')))
+    );
+    return;
+  }
+
+  // Медиа: сначала кэш, фоном обновляем.
   event.respondWith(
     caches.match(req).then(hit => {
       const network = fetch(req)
