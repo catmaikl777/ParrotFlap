@@ -37,6 +37,7 @@
           <strong id="hud-score-opp">0</strong>
         </div>
       </div>
+      <div id="hud-combo" class="hud-combo" hidden><b>×2</b><small>комбо</small></div>
       <div class="hud-net" id="hud-net">
         <span class="net-chip" id="hud-ping">— ms</span>
         <span class="net-chip" id="hud-buffer">буфер —</span>
@@ -254,6 +255,7 @@
             <button data-species="ara" type="button"><i class="swatch sw-ara"></i>Ара</button>
             <button data-species="cockatoo" type="button"><i class="swatch sw-cockatoo"></i>Какаду</button>
             <button data-species="grey" type="button"><i class="swatch sw-grey"></i>Жако</button>
+            <button data-species="ringneck" type="button"><i class="swatch sw-ringneck"></i>Ожереловый</button>
           </div>
         </div>
         <div class="field">
@@ -272,6 +274,8 @@
           <li><b>Взмах:</b> тап по экрану, клик мышью или пробел. В соло — где угодно, в дуэли — по игровому полю.</li>
           <li><b>Цель:</b> пролететь между бамбуковыми трубами. Труба или земля — конец раунда.</li>
           <li><b>Фрукты:</b> банан +1, манго +3, звезда — 3 секунды неуязвимости.</li>
+          <li><b>Золотое кольцо:</b> точный пролёт через центр даёт +5 и комбо — каждое следующее кольцо подряд дороже.</li>
+          <li><b>Впритирку:</b> пролёт вплотную к кромке трубы даёт дополнительное очко.</li>
           <li><b>Дуэль:</b> оба летят одновременно. Побеждает тот, кто продержался дольше. Если разница меньше 50 мс — ничья.</li>
           <li><b>Синхронные трубы:</b> одинаковый seed и сдвиг по дистанции — видно, кто кого догоняет.</li>
           <li><b>Связь:</b> прямой WebRTC-канал. Свой попугай управляется мгновенно, соперник сглаживается интерполяцией.</li>

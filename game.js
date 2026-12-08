@@ -516,7 +516,115 @@
     nightTint: [hexToRgb('#ffd9a0'), hexToRgb('#0a1830')]
   };
 
-  const col = (key, t, a = 1) => rgb(mixRgb(PAL[key][0], PAL[key][1], clamp(t, 0, 1)), a);
+  // Биомы: каждая запись — полный набор день/ночь. Палитры плавно
+  // перетекают друг в друга по мере прохождения труб, поэтому фон
+  // не выглядит одной и той же картинкой весь забег.
+  const BIOMES = [
+    {
+      name: 'Джунгли',
+      pal: PAL
+    },
+    {
+      name: 'Закат',
+      pal: {
+        skyTop: [hexToRgb('#ff9a62'), hexToRgb('#0b1233')],
+        skyBot: [hexToRgb('#ffe7b3'), hexToRgb('#3a2350')],
+        sun: [hexToRgb('#fff1c0'), hexToRgb('#ffe2b0')],
+        mountainFar: [hexToRgb('#d08a86'), hexToRgb('#241a44')],
+        mountainNear: [hexToRgb('#9c5f6f'), hexToRgb('#161030')],
+        jungle: [hexToRgb('#6f6a3e'), hexToRgb('#141024')],
+        jungleDark: [hexToRgb('#4c4a29'), hexToRgb('#0b0918')],
+        leaf: [hexToRgb('#84793f'), hexToRgb('#1a1730')],
+        leafFront: [hexToRgb('#453c22'), hexToRgb('#07050f')],
+        ground: [hexToRgb('#f0c583'), hexToRgb('#3b2b2a')],
+        groundDark: [hexToRgb('#cf9c5c'), hexToRgb('#291d1e')],
+        bamboo: [hexToRgb('#c2b34f'), hexToRgb('#3f3423')],
+        bambooLight: [hexToRgb('#efe092'), hexToRgb('#63502f')],
+        bambooDark: [hexToRgb('#87802f'), hexToRgb('#241c12')],
+        nightTint: [hexToRgb('#ffd9a0'), hexToRgb('#0a1830')]
+      }
+    },
+    {
+      name: 'Гроза',
+      pal: {
+        skyTop: [hexToRgb('#6f8ba3'), hexToRgb('#050b18')],
+        skyBot: [hexToRgb('#c3d5de'), hexToRgb('#16263a')],
+        sun: [hexToRgb('#eef4ff'), hexToRgb('#dfe9ff')],
+        mountainFar: [hexToRgb('#8aa0ad'), hexToRgb('#101d2c')],
+        mountainNear: [hexToRgb('#5f7686'), hexToRgb('#0a1420')],
+        jungle: [hexToRgb('#3f6150'), hexToRgb('#08161a')],
+        jungleDark: [hexToRgb('#2b463c'), hexToRgb('#051015')],
+        leaf: [hexToRgb('#3f6f5a'), hexToRgb('#0a1c1f')],
+        leafFront: [hexToRgb('#233f36'), hexToRgb('#040d10')],
+        ground: [hexToRgb('#c9cba8'), hexToRgb('#2b332f')],
+        groundDark: [hexToRgb('#a9ae8b'), hexToRgb('#1e2523')],
+        bamboo: [hexToRgb('#93b25c'), hexToRgb('#2f4630')],
+        bambooLight: [hexToRgb('#cbe08e'), hexToRgb('#48603f')],
+        bambooDark: [hexToRgb('#5f7d3a'), hexToRgb('#1b2a1c')],
+        nightTint: [hexToRgb('#cfe0ff'), hexToRgb('#081426')]
+      }
+    },
+    {
+      name: 'Сакура',
+      pal: {
+        skyTop: [hexToRgb('#ffc6d9'), hexToRgb('#0c1030')],
+        skyBot: [hexToRgb('#fff2f6'), hexToRgb('#33204a')],
+        sun: [hexToRgb('#fff6e6'), hexToRgb('#ffe7f2')],
+        mountainFar: [hexToRgb('#d9a6bd'), hexToRgb('#231a42')],
+        mountainNear: [hexToRgb('#b97e9d'), hexToRgb('#150f2e')],
+        jungle: [hexToRgb('#5f7d62'), hexToRgb('#121426')],
+        jungleDark: [hexToRgb('#44604a'), hexToRgb('#0a0b1a')],
+        leaf: [hexToRgb('#6c9a6e'), hexToRgb('#182038')],
+        leafFront: [hexToRgb('#3a5a44'), hexToRgb('#05080f')],
+        ground: [hexToRgb('#eadcc6'), hexToRgb('#352b35')],
+        groundDark: [hexToRgb('#cbb79e'), hexToRgb('#241d26')],
+        bamboo: [hexToRgb('#a8c76a'), hexToRgb('#37452f')],
+        bambooLight: [hexToRgb('#dceba4'), hexToRgb('#53653f')],
+        bambooDark: [hexToRgb('#72953f'), hexToRgb('#212c1a')],
+        nightTint: [hexToRgb('#ffd7e4'), hexToRgb('#0c1030')]
+      }
+    },
+    {
+      name: 'Ледник',
+      pal: {
+        skyTop: [hexToRgb('#8fd8ea'), hexToRgb('#07152e')],
+        skyBot: [hexToRgb('#eafcff'), hexToRgb('#163a55')],
+        sun: [hexToRgb('#ffffff'), hexToRgb('#e6f6ff')],
+        mountainFar: [hexToRgb('#9fc6d6'), hexToRgb('#102a3e')],
+        mountainNear: [hexToRgb('#6f9fb6'), hexToRgb('#0a1d2e')],
+        jungle: [hexToRgb('#3f7f7a'), hexToRgb('#082024')],
+        jungleDark: [hexToRgb('#2a5f5c'), hexToRgb('#051417')],
+        leaf: [hexToRgb('#4f9a8d'), hexToRgb('#0a2a2c')],
+        leafFront: [hexToRgb('#2c6a63'), hexToRgb('#041213')],
+        ground: [hexToRgb('#e6f0ec'), hexToRgb('#2c3a3c')],
+        groundDark: [hexToRgb('#c6d8d3'), hexToRgb('#1e2a2c')],
+        bamboo: [hexToRgb('#9bd0b4'), hexToRgb('#2f5047')],
+        bambooLight: [hexToRgb('#d4f0dd'), hexToRgb('#4c7062')],
+        bambooDark: [hexToRgb('#5f9a80'), hexToRgb('#1b352d')],
+        nightTint: [hexToRgb('#dff4ff'), hexToRgb('#07152e')]
+      }
+    }
+  ];
+
+  let activePal = PAL;
+
+  function resolvePalette(a, b, k) {
+    const out = {};
+    for (const key in PAL) {
+      const av = (a && a[key]) || PAL[key];
+      const bv = (b && b[key]) || PAL[key];
+      out[key] = [
+        mixRgb(av[0], bv[0], k),
+        mixRgb(av[1], bv[1], k)
+      ];
+    }
+    return out;
+  }
+
+  const col = (key, t, a = 1) => {
+    const pair = (activePal && activePal[key]) || PAL[key] || PAL.skyBot;
+    return rgb(mixRgb(pair[0], pair[1], clamp(t, 0, 1)), a);
+  };
 
   const SPECIES = {
     ara: {
@@ -532,37 +640,57 @@
     grey: {
       body: '#8d99a6', bodyLight: '#b9c3cc', head: '#8d99a6', wing: '#68707a',
       wingAccent: '#c0392b', tail: '#c0392b', beak: '#2f2f2f', beakLower: '#232323'
+    },
+    ringneck: {
+      body: '#45a94d', bodyLight: '#8bd66d', head: '#58bd59', wing: '#258444',
+      wingAccent: '#b7df75', tail: '#23834b', beak: '#d94b55', beakLower: '#a82f42',
+      ring: '#262b35', ringAccent: '#e8d5a0'
     }
   };
 
-  const SPECIES_NAMES = { ara: 'Ара', cockatoo: 'Какаду', grey: 'Жако' };
+  const SPECIES_NAMES = { ara: 'Ара', cockatoo: 'Какаду', grey: 'Жако', ringneck: 'Ожереловый' };
+
+  // Скины открываются по личному рекорду: это видимая цель забега,
+  // а не просто переключатель цвета в настройках.
+  const SKIN_UNLOCK = { ara: 0, cockatoo: 8, grey: 20, ringneck: 35 };
+  const SPECIES_ORDER = ['ara', 'cockatoo', 'grey', 'ringneck'];
+
+  function skinUnlocked(species, best) {
+    return (best || 0) >= (SKIN_UNLOCK[species] || 0);
+  }
 
   function drawParrot(ctx, x, y, rot, species, wingPhase, opts) {
     const S = SPECIES[species] || SPECIES.ara;
     const o = opts || {};
     const scale = o.scale || 1;
     const amp = o.wingAmp != null ? o.wingAmp : 0.5;
+    // squash&stretch на взмахе: 0..1, приходит из wingKick
+    const squash = clamp(o.squash || 0, 0, 1);
+    // отставание хвоста и хохолка от поворота тела
+    const lag = clamp(o.lag || 0, -1.2, 1.2);
 
     ctx.save();
     ctx.globalAlpha = o.alpha != null ? o.alpha : 1;
     ctx.translate(x, y);
     ctx.rotate(rot);
     ctx.scale(scale, scale);
+    if (squash > 0.01) ctx.scale(1 + squash * 0.075, 1 - squash * 0.065);
 
     // хвост
+    const tailLift = lag * 7;
     ctx.fillStyle = S.tail;
     ctx.beginPath();
     ctx.moveTo(-11, 2);
-    ctx.lineTo(-31, 10 + Math.sin(wingPhase) * 2.5);
-    ctx.lineTo(-29, 16);
+    ctx.lineTo(-31, 10 + Math.sin(wingPhase) * 2.5 + tailLift);
+    ctx.lineTo(-29, 16 + tailLift * 0.7);
     ctx.lineTo(-9, 9);
     ctx.closePath();
     ctx.fill();
     ctx.globalAlpha *= 0.82;
     ctx.beginPath();
     ctx.moveTo(-10, 6);
-    ctx.lineTo(-28, 16);
-    ctx.lineTo(-22, 19);
+    ctx.lineTo(-28, 16 + tailLift);
+    ctx.lineTo(-22, 19 + tailLift * 0.8);
     ctx.lineTo(-7, 12);
     ctx.closePath();
     ctx.fill();
@@ -607,6 +735,20 @@
       ctx.fill();
     }
 
+    // Характерное тёмное ожерелье индийского кольчатого попугая.
+    if (S.ring) {
+      ctx.strokeStyle = S.ring;
+      ctx.lineWidth = 1.8;
+      ctx.beginPath();
+      ctx.arc(10.5, -5.8, 8.2, 0.18, 1.9);
+      ctx.stroke();
+      ctx.strokeStyle = S.ringAccent;
+      ctx.lineWidth = 1.15;
+      ctx.beginPath();
+      ctx.arc(10.5, -5.8, 8.2, 0.18, 1.35);
+      ctx.stroke();
+    }
+
     // хохолок
     if (S.crest) {
       ctx.fillStyle = S.crest;
@@ -614,7 +756,7 @@
         const a = -1.9 + i * 0.42;
         ctx.save();
         ctx.translate(9.5, -16.5);
-        ctx.rotate(a + Math.sin(wingPhase) * 0.06);
+        ctx.rotate(a + Math.sin(wingPhase) * 0.06 + lag * 0.22);
         ctx.beginPath();
         ctx.moveTo(0, 0);
         ctx.quadraticCurveTo(3.5, -7 - i, 8, -2.4);
@@ -640,6 +782,31 @@
     ctx.lineTo(18, -2);
     ctx.closePath();
     ctx.fill();
+
+    // Рим-лайт: светлая кромка сверху-слева отделяет птицу от фона
+    // и делает силуэт читаемым даже на светлом небе.
+    ctx.save();
+    ctx.lineWidth = 2.4;
+    ctx.strokeStyle = 'rgba(255,255,255,0.2)';
+    ctx.beginPath();
+    ctx.ellipse(0, 0, 16.5, 12.6, -0.05, Math.PI * 1.02, Math.PI * 1.92);
+    ctx.stroke();
+    ctx.lineWidth = 0.9;
+    ctx.strokeStyle = 'rgba(255,255,255,0.52)';
+    ctx.beginPath();
+    ctx.ellipse(0, 0, 15.2, 11.3, -0.05, Math.PI * 1.06, Math.PI * 1.88);
+    ctx.stroke();
+    ctx.lineWidth = 1.7;
+    ctx.strokeStyle = 'rgba(255,255,255,0.3)';
+    ctx.beginPath();
+    ctx.arc(12, -8, 9.2, Math.PI * 1.02, Math.PI * 1.95);
+    ctx.stroke();
+    ctx.lineWidth = 0.8;
+    ctx.strokeStyle = 'rgba(255,255,255,0.55)';
+    ctx.beginPath();
+    ctx.arc(12, -8, 8.4, Math.PI * 1.08, Math.PI * 1.9);
+    ctx.stroke();
+    ctx.restore();
 
     // глаз
     ctx.fillStyle = '#ffffff';
@@ -684,12 +851,14 @@
       this.items = [];
       for (let i = 0; i < max; i++) this.items.push(new Particle());
       this.cursor = 0;
+      this.activeCount = 0;
     }
 
     spawn(cfg) {
       if (!this.max) return;
       const p = this.items[this.cursor];
       this.cursor = (this.cursor + 1) % this.items.length;
+      if (!p.active) this.activeCount++;
       p.active = true;
       p.x = cfg.x;
       p.y = cfg.y;
@@ -757,13 +926,29 @@
       }
     }
 
+    trail(x, y, color) {
+      this.spawn({
+        x: x + rand(-4, 4),
+        y: y + rand(-6, 6),
+        vx: rand(-95, -45),
+        vy: rand(-16, 16),
+        life: rand(0.26, 0.5),
+        size: rand(1.2, 2.3),
+        color,
+        kind: 'spark',
+        gravity: 8
+      });
+    }
+
     update(dt) {
+      if (this.activeCount === 0) return;
       for (let i = 0; i < this.items.length; i++) {
         const p = this.items[i];
         if (!p.active) continue;
         p.life -= dt;
         if (p.life <= 0) {
           p.active = false;
+          this.activeCount = Math.max(0, this.activeCount - 1);
           continue;
         }
         p.vy += p.gravity * dt;
@@ -775,6 +960,7 @@
     }
 
     draw(ctx) {
+      if (this.activeCount === 0) return;
       for (let i = 0; i < this.items.length; i++) {
         const p = this.items[i];
         if (!p.active) continue;
@@ -799,6 +985,7 @@
 
     reset() {
       for (const p of this.items) p.active = false;
+      this.activeCount = 0;
     }
   }
 
@@ -829,6 +1016,15 @@
       else if (roll < 0.265) p.fruit = 3; // звезда
 
       p.fy = clamp(p.gapY + (rnd() - 0.5) * 52, p.gapY - GAP / 2 + 26, p.gapY + GAP / 2 - 26);
+
+      // Золотое кольцо появляется через каждые четыре трубы.
+      // Его высота детерминирована seed'ом: ежедневный и сетевой режимы честные.
+      p.ring = index % 4 === 2;
+      p.ringY = clamp(
+        p.gapY + (rnd() - 0.5) * Math.min(76, GAP * 0.34),
+        p.gapY - GAP / 2 + 30,
+        p.gapY + GAP / 2 - 30
+      );
       return p;
     }
 
@@ -922,6 +1118,7 @@
       this.wing = Math.random() * TAU;
       this.wingKick = 0;
       this.collected = new Set();
+      this.ringStreak = 0;
       this.deadAt = 0;
     }
 
@@ -965,7 +1162,8 @@
         p: this.pipes,
         a: this.alive ? 1 : 0,
         inv: this.invUntil,
-        col: Array.from(this.collected)
+        col: Array.from(this.collected),
+        rs: this.ringStreak
       };
     }
 
@@ -978,6 +1176,7 @@
       this.alive = !!rec.a;
       this.invUntil = rec.inv;
       this.collected = new Set(rec.col);
+      this.ringStreak = rec.rs || 0;
     }
   }
 
@@ -2389,6 +2588,7 @@
         hud: $('#hud'),
         scoreMe: $('#hud-score-me'),
         scoreOpp: $('#hud-score-opp'),
+        combo: $('#hud-combo'),
         oppName: $('#hud-opp-name'),
         roundLabel: $('#hud-round-label'),
         series: $('#hud-series'),
@@ -2499,6 +2699,18 @@
       this.el.rollback.textContent = 'RB ' + g.rollbackCount;
       this.el.rollback.classList.toggle('on', g.rollbackFlash > 0);
       this.el.net.hidden = g.mode !== 'online';
+
+      const combo = me.ringStreak | 0;
+      if (this.el.combo) {
+        if (combo > 1) {
+          this.el.combo.hidden = false;
+          const b = this.el.combo.querySelector('b');
+          if (b) b.textContent = '×' + combo;
+          this.el.combo.classList.toggle('hot', combo >= 3);
+        } else {
+          this.el.combo.hidden = true;
+        }
+      }
     }
 
     bump(side) {
@@ -2940,7 +3152,13 @@
         b.classList.toggle('is-active', (b.dataset.soundValue === 'off') === !!s.muted);
       });
       $$('#set-species button').forEach(b => {
-        b.classList.toggle('is-active', b.dataset.species === s.species);
+        const sp = b.dataset.species;
+        const need = SKIN_UNLOCK[sp] || 0;
+        const locked = !skinUnlocked(sp, this.game.lb.soloBest);
+        b.classList.toggle('is-active', sp === s.species);
+        b.classList.toggle('is-locked', locked);
+        b.dataset.need = locked ? need + ' очк.' : '';
+        b.title = locked ? `Откроется на ${need} очках` : (SPECIES_NAMES[sp] || sp);
       });
       this.el.setName.value = s.name || '';
     }
@@ -2961,7 +3179,28 @@
   class Game {
     constructor() {
       this.canvas = $('#game');
-      this.ctx = this.canvas.getContext('2d', { alpha: false });
+      // На слабых телефонах уменьшаем цену каждого кадра: меньше пикселей
+      // для отрисовки и меньше частиц, без изменения физики игры.
+      const cores = navigator.hardwareConcurrency || 4;
+      const memory = navigator.deviceMemory || 4;
+      // Мобильные GPU часто слабее, чем подсказывают hardwareConcurrency/deviceMemory.
+      // Снижаем только стоимость кадра (DPR/декор/частицы), но оставляем рендер 60 FPS.
+      const isAndroid = /Android/i.test(navigator.userAgent);
+      const mobileDevice = isAndroid || /iPhone|iPad|iPod/i.test(navigator.userAgent);
+      // Android GPU'lar arasında büyük fark var; daha düşük iç çözünürlük
+      // çizim yükünü azaltır, CSS boyutu ve oyun fiziği değişmez.
+      this.lowPower = mobileDevice && (cores <= 8 || memory <= 6);
+      this.mediumPower = mobileDevice && !this.lowPower;
+      this.maxDpr = isAndroid
+        ? (this.lowPower ? 0.82 : 1.0)
+        : (this.lowPower ? 1.0 : (this.mediumPower ? 1.25 : 1.5));
+      this.renderInterval = 1000 / 60;
+      this.lastRender = 0;
+      this.ctx = this.canvas.getContext('2d', { alpha: false, desynchronized: true });
+      this.skyCache = null;
+      this.skyCacheKey = '';
+      this.vignetteCache = null;
+      this.glowCache = null;
       this.settings = Object.assign({}, DEFAULT_SETTINGS, loadJSON(SETTINGS_KEY, {}));
 
       this.audio = new AudioManager(this.settings);
@@ -2973,7 +3212,7 @@
       this.net.gameSpecies = this.settings.species;
       this.ui = new UIManager(this);
 
-      this.particles = new Particles(this.settings.effects === false ? 0 : 240);
+      this.particles = new Particles(this.settings.effects === false ? 0 : (this.lowPower ? 28 : (this.mediumPower ? 90 : 160)));
       this.history = new SimHistory(760);
 
       this.state = STATE.MENU;
@@ -3013,6 +3252,23 @@
       this.targetNight = 0;
       this.shake = 0;
       this.flash = 0;
+
+      // Отклик: короткая заморозка кадра и замедление после смерти,
+      // плавный zoom-punch на очки и всплывающие числа.
+      this.hitStop = 0;
+      this.slowUntil = 0;
+      this.slowScale = 1;
+      this.zoomPunch = 0;
+      this.finishAt = 0;
+      this.floaters = [];
+      this.trailAcc = 0;
+      this.birdSmoothRot = 0;
+      this.biomeIndex = -1;
+      this.ambient = { leaves: [], fireflies: [], flock: [] };
+      this.ambientReady = false;
+      this.hazeKey = '';
+      this.hazeCache = null;
+      this.fireflySprite = null;
 
       this.rollbackCount = 0;
       this.rollbackFlash = 0;
@@ -3206,9 +3462,15 @@
       });
       $$('#set-species button').forEach(btn => {
         btn.addEventListener('click', () => {
-          this.settings.species = btn.dataset.species;
-          this.me.species = btn.dataset.species;
-          this.net.gameSpecies = btn.dataset.species;
+          const sp = btn.dataset.species;
+          if (!skinUnlocked(sp, this.lb.soloBest)) {
+            const need = SKIN_UNLOCK[sp] || 0;
+            this.ui.toast(`Скин «${SPECIES_NAMES[sp]}» откроется на ${need} очках в тренировке`, 3200);
+            return;
+          }
+          this.settings.species = sp;
+          this.me.species = sp;
+          this.net.gameSpecies = sp;
           this.ui.syncSettings();
           this.saveSettings();
           this.cloud.publishScore();
@@ -3338,7 +3600,7 @@
 
     resize() {
       const rect = this.canvas.getBoundingClientRect();
-      const dpr = Math.min(2, window.devicePixelRatio || 1);
+      const dpr = Math.min(this.maxDpr || (this.lowPower ? 1 : 1.5), window.devicePixelRatio || 1);
       const w = Math.max(1, Math.round(rect.width * dpr));
       const h = Math.max(1, Math.round(rect.height * dpr));
       if (this.canvas.width !== w) this.canvas.width = w;
@@ -3349,13 +3611,18 @@
       BIRD_X = Math.round(clamp(VW * 0.22, 96, 300));
       this.birdX = BIRD_X;
       this.makeStars();
+      this.skyCache = null;
+      this.skyCacheKey = '';
+      this.vignetteCache = null;
+      this.ambientReady = false;
+      this.hazeKey = '';
       this.drawLogo();
     }
 
     makeStars() {
       this.stars = [];
       const rnd = mulberry32(90210);
-      for (let i = 0; i < 90; i++) {
+      for (let i = 0, count = this.lowPower ? 34 : 90; i < count; i++) {
         this.stars.push({
           x: rnd() * VW,
           y: rnd() * 430,
@@ -3363,6 +3630,290 @@
           p: rnd() * TAU
         });
       }
+    }
+
+    /* --------------------- палитры и биомы --------------------- */
+
+    paletteState(pipes) {
+      const per = 14;
+      const pos = Math.max(0, pipes) / per;
+      const idx = Math.floor(pos) % BIOMES.length;
+      const next = (idx + 1) % BIOMES.length;
+      const f = pos - Math.floor(pos);
+      // Первые 10-11 труб биом держится, затем плавно перетекает в следующий.
+      const k = clamp((f - 0.76) / 0.24, 0, 1);
+      return { idx, next, k };
+    }
+
+    applyPalette(pipes) {
+      const st = this.paletteState(pipes);
+      const key = st.idx + ':' + Math.round(st.k * 12) + ':' + st.next;
+      if (this.palCacheKey !== key) {
+        this.palCacheKey = key;
+        this.palCache = resolvePalette(BIOMES[st.idx].pal, BIOMES[st.next].pal, smooth(st.k));
+        this.hazeKey = '';
+      }
+      activePal = this.palCache;
+      return st;
+    }
+
+    /* ----------------------- декор сцены ----------------------- */
+
+    makeAmbient() {
+      const q = this.lowPower ? 0.45 : 1;
+      const leaves = [];
+      const leafCount = Math.round(9 * q) + 2;
+      for (let i = 0; i < leafCount; i++) {
+        leaves.push({
+          x: Math.random() * VW,
+          y: Math.random() * GROUND_Y,
+          vx: rand(-26, -10),
+          vy: rand(14, 34),
+          rot: rand(0, TAU),
+          vr: rand(-1.4, 1.4),
+          size: rand(3.5, 7.5),
+          wob: rand(0, TAU),
+          front: Math.random() < 0.35
+        });
+      }
+      const fireflies = [];
+      const ffCount = Math.round(12 * q) + 3;
+      for (let i = 0; i < ffCount; i++) {
+        fireflies.push({
+          x: Math.random() * VW,
+          y: 180 + Math.random() * (GROUND_Y - 220),
+          p: rand(0, TAU),
+          r: rand(8, 26),
+          s: rand(0.5, 1.3),
+          size: rand(1.6, 3.4)
+        });
+      }
+      const flock = [];
+      for (let g = 0; g < (this.lowPower ? 1 : 2); g++) {
+        flock.push({
+          x: rand(0, VW),
+          y: rand(44, 168),
+          v: rand(10, 20),
+          p: rand(0, TAU),
+          n: 3 + ((Math.random() * 3) | 0)
+        });
+      }
+      this.ambient = { leaves, fireflies, flock };
+      this.ambientReady = true;
+    }
+
+    updateAmbient(dt) {
+      if (!this.ambientReady) this.makeAmbient();
+      const a = this.ambient;
+      for (const l of a.leaves) {
+        l.wob += dt * 1.7;
+        l.x += (l.vx + Math.sin(l.wob) * 10) * dt;
+        l.y += l.vy * dt;
+        l.rot += l.vr * dt;
+        if (l.y > GROUND_Y + 8) {
+          l.y = rand(-50, -8);
+          l.x = Math.random() * VW;
+        }
+        if (l.x < -24) {
+          l.x = VW + 20;
+          l.y = rand(-40, 120);
+        }
+      }
+      for (const f of a.fireflies) f.p += dt * f.s;
+      for (const g of a.flock) {
+        g.x -= g.v * dt;
+        if (g.x < -90) {
+          g.x = VW + rand(20, 180);
+          g.y = rand(60, 220);
+          g.n = 3 + ((Math.random() * 3) | 0);
+        }
+      }
+    }
+
+    makeGlowSprite(size, inner, outer) {
+      const c = document.createElement('canvas');
+      c.width = c.height = size;
+      const g = c.getContext('2d');
+      const grad = g.createRadialGradient(size / 2, size / 2, 1, size / 2, size / 2, size / 2);
+      grad.addColorStop(0, inner);
+      grad.addColorStop(0.45, outer);
+      grad.addColorStop(1, 'rgba(0,0,0,0)');
+      g.fillStyle = grad;
+      g.fillRect(0, 0, size, size);
+      return c;
+    }
+
+    drawAmbientSky(ctx, night, scroll) {
+      if (!this.ambientReady) this.makeAmbient();
+
+      // Лучи солнца: дешёвые аддитивные клинья, только днём.
+      if (night < 0.7 && !this.lowPower) {
+        const x = VW * 0.76 - ((scroll * 0.012) % 90);
+        const y = 118 + Math.sin(this.time * 0.25) * 3;
+        ctx.save();
+        ctx.globalCompositeOperation = 'lighter';
+        ctx.globalAlpha = (1 - night) * 0.06;
+        ctx.fillStyle = '#ffe9a8';
+        for (let i = 0; i < 3; i++) {
+          const a = -0.95 + i * 0.44 + Math.sin(this.time * 0.3 + i) * 0.05;
+          ctx.save();
+          ctx.translate(x, y);
+          ctx.rotate(a);
+          ctx.beginPath();
+          ctx.moveTo(0, 0);
+          ctx.lineTo(300, -30);
+          ctx.lineTo(300, 30);
+          ctx.closePath();
+          ctx.fill();
+          ctx.restore();
+        }
+        ctx.restore();
+      }
+
+      // Далёкая стая — живая точка в небе, не влияет на геймплей.
+      const a = this.ambient;
+      ctx.save();
+      ctx.strokeStyle = col('jungleDark', night, 0.38);
+      ctx.lineWidth = 1.1;
+      ctx.lineCap = 'round';
+      for (const f of a.flock) {
+        for (let i = 0; i < f.n; i++) {
+          const bx = f.x + (i - f.n / 2) * 10;
+          if (bx < -30 || bx > VW + 30) continue;
+          const oy = Math.abs(i - f.n / 2) * 3.6 + Math.sin(this.time * 0.9 + f.p + i) * 1.6;
+          const wing = Math.sin(this.time * 5 + f.p + i * 0.7) * 1.9;
+          ctx.beginPath();
+          ctx.moveTo(bx - 4, f.y + oy + wing);
+          ctx.quadraticCurveTo(bx, f.y + oy - 1.5, bx + 4, f.y + oy + wing);
+          ctx.stroke();
+        }
+      }
+      ctx.restore();
+    }
+
+    drawLeaf(ctx, l, night) {
+      ctx.save();
+      ctx.translate(l.x, l.y);
+      ctx.rotate(l.rot);
+      ctx.fillStyle = col('leaf', night, 0.82);
+      ctx.beginPath();
+      ctx.moveTo(-l.size * 2.1, 0);
+      ctx.quadraticCurveTo(0, -l.size * 1.05, l.size * 2.1, 0);
+      ctx.quadraticCurveTo(0, l.size * 1.05, -l.size * 2.1, 0);
+      ctx.closePath();
+      ctx.fill();
+      ctx.strokeStyle = col('leafFront', night, 0.6);
+      ctx.lineWidth = 0.7;
+      ctx.beginPath();
+      ctx.moveTo(-l.size * 1.8, 0);
+      ctx.lineTo(l.size * 1.8, 0);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    drawAmbientFront(ctx, night) {
+      if (!this.ambientReady) this.makeAmbient();
+      const a = this.ambient;
+      for (const l of a.leaves) {
+        if (l.front) this.drawLeaf(ctx, l, night);
+      }
+      if (night < 0.12) return;
+      if (!this.fireflySprite) {
+        this.fireflySprite = this.makeGlowSprite(48, 'rgba(255,240,150,0.9)', 'rgba(255,214,80,0.28)');
+      }
+      ctx.save();
+      for (const f of a.fireflies) {
+        const x = f.x + Math.cos(f.p) * f.r;
+        const y = f.y + Math.sin(f.p * 1.3) * f.r * 0.6;
+        const tw = 0.35 + 0.65 * Math.abs(Math.sin(f.p * 1.7));
+        const s = f.size * 8;
+        ctx.globalAlpha = night * tw * 0.85;
+        ctx.drawImage(this.fireflySprite, x - s / 2, y - s / 2, s, s);
+        ctx.globalAlpha = night * tw;
+        ctx.fillStyle = '#fff6c1';
+        ctx.beginPath();
+        ctx.arc(x, y, f.size * 0.5, 0, TAU);
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+
+    hazeSprite() {
+      const key = this.palCacheKey + '|' + Math.round(this.dayFactor * 8);
+      if (this.hazeKey === key && this.hazeCache) return this.hazeCache;
+      const c = document.createElement('canvas');
+      c.width = 8;
+      c.height = 128;
+      const g = c.getContext('2d');
+      const grad = g.createLinearGradient(0, 0, 0, 128);
+      grad.addColorStop(0, col('skyBot', this.dayFactor, 0));
+      grad.addColorStop(0.5, col('skyBot', this.dayFactor, 0.32));
+      grad.addColorStop(1, col('skyBot', this.dayFactor, 0));
+      g.fillStyle = grad;
+      g.fillRect(0, 0, 8, 128);
+      this.hazeKey = key;
+      this.hazeCache = c;
+      return c;
+    }
+
+    drawHazeBand(ctx, y, h) {
+      ctx.drawImage(this.hazeSprite(), 0, y, VW, h);
+    }
+
+    /* --------------------- всплывающие числа ------------------- */
+
+    spawnFloater(text, x, y, color, big) {
+      if (this.settings.effects === false) return;
+      let fx = clamp(x, 56, VW - 56);
+      let fy = clamp(y, 96, GROUND_Y - 28);
+      // Разводим одновременные числа по вертикали, чтобы они не слипались
+      // в одно пятно, когда птица держится на одной высоте.
+      for (let i = 0; i < this.floaters.length; i++) {
+        const o = this.floaters[i];
+        if (Math.abs(o.x - fx) < 54 && Math.abs(o.y - fy) < 20) fy += 20;
+      }
+      fy = clamp(fy, 96, GROUND_Y - 28);
+      this.floaters.push({
+        text,
+        x: fx,
+        y: fy,
+        vy: -48,
+        life: big ? 1.15 : 0.85,
+        maxLife: big ? 1.15 : 0.85,
+        color: color || '#fff2b0',
+        size: big ? 23 : 15
+      });
+      if (this.floaters.length > 6) this.floaters.shift();
+    }
+
+    updateFloaters(dt) {
+      const arr = this.floaters;
+      for (let i = arr.length - 1; i >= 0; i--) {
+        const f = arr[i];
+        f.life -= dt;
+        f.y += f.vy * dt;
+        f.vy *= 1 - Math.min(0.9, dt * 1.4);
+        if (f.life <= 0) arr.splice(i, 1);
+      }
+    }
+
+    drawFloaters(ctx) {
+      if (!this.floaters.length) return;
+      ctx.save();
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.lineJoin = 'round';
+      for (const f of this.floaters) {
+        const a = clamp(f.life / f.maxLife, 0, 1);
+        ctx.globalAlpha = Math.min(1, a * 1.7);
+        ctx.font = `800 ${f.size}px "Segoe UI", system-ui, sans-serif`;
+        ctx.lineWidth = 4;
+        ctx.strokeStyle = 'rgba(4,20,22,0.55)';
+        ctx.strokeText(f.text, f.x, f.y);
+        ctx.fillStyle = f.color;
+        ctx.fillText(f.text, f.x, f.y);
+      }
+      ctx.restore();
     }
 
     /* ------------------------- навигация ----------------------- */
@@ -3421,6 +3972,17 @@
       this.me.reset(0);
       this.pipeField = new PipeField(hashString('menu-' + (Math.random() * 1e9)));
       this.menuScroll = 0;
+      this.hitStop = 0;
+      this.slowUntil = 0;
+      this.slowScale = 1;
+      this.zoomPunch = 0;
+      this.finishAt = 0;
+      this.floaters.length = 0;
+      this.trailAcc = 0;
+      this.birdSmoothRot = 0;
+      this.biomeIndex = -1;
+      this.dayFactor = 0;
+      this.targetNight = 0;
     }
 
     quitToMenu() {
@@ -3566,6 +4128,15 @@
       this.particles.reset();
       this.dayFactor = 0;
       this.targetNight = 0;
+      this.hitStop = 0;
+      this.slowUntil = 0;
+      this.slowScale = 1;
+      this.zoomPunch = 0;
+      this.finishAt = 0;
+      this.floaters.length = 0;
+      this.trailAcc = 0;
+      this.birdSmoothRot = 0;
+      this.biomeIndex = -1;
 
       let startLocal = hostSide ? payload.startAt : this.net.toLocal(payload.startAt);
       if (!hostSide && !this.net.clockReady()) startLocal = now() + 3000;
@@ -3607,6 +4178,15 @@
       this.dayFactor = 0;
       this.targetNight = 0;
       this.shake = 0;
+      this.hitStop = 0;
+      this.slowUntil = 0;
+      this.slowScale = 1;
+      this.zoomPunch = 0;
+      this.finishAt = 0;
+      this.floaters.length = 0;
+      this.trailAcc = 0;
+      this.birdSmoothRot = 0;
+      this.biomeIndex = -1;
 
       this.state = STATE.COUNTDOWN;
       this.roundStartMs = now() + 1600;
@@ -3656,11 +4236,15 @@
       this.audio.crash();
       this.shake = 1;
       this.flash = 0.7;
+      this.hitStop = 0.07;
+      this.slowUntil = now() + 380;
+      this.zoomPunch = 0.9;
       const s = SPECIES[this.me.species] || SPECIES.ara;
       this.particles.crash(BIRD_X, this.me.y, s.body);
 
       if (this.mode === 'solo' || this.mode === 'daily') {
-        this.finishSolo();
+        // Даём кадру «выдохнуть»: заморозка, падение и только потом итог.
+        this.finishAt = now() + 640;
         return;
       }
       if (!this.peerDeath) this.ui.showBanner('Соперник ещё летит…', 1600);
@@ -3678,6 +4262,7 @@
     finishSolo() {
       const isDaily = this.mode === 'daily';
       const date = this.dailyDate || todayUTC();
+      const prevSoloBest = this.lb.soloBest;
       let bestBefore;
       let best;
       let record;
@@ -3700,6 +4285,17 @@
           bs: this.lb.soloBest,
           w: this.lb.data.session.wins
         });
+      }
+
+      // Открытие скинов по личному рекорду.
+      const soloNow = this.lb.soloBest;
+      const newly = SPECIES_ORDER.filter(sp => {
+        const need = SKIN_UNLOCK[sp] || 0;
+        return need > prevSoloBest && need <= soloNow;
+      });
+      this.ui.syncSettings();
+      if (newly.length) {
+        this.ui.toast('Открыт скин: ' + newly.map(sp => SPECIES_NAMES[sp]).join(', '), 3800);
       }
 
       this.state = STATE.ROUND;
@@ -4151,16 +4747,44 @@
     frame(ts) {
       const dt = Math.min(0.1, Math.max(0, (ts - this.lastFrame) / 1000));
       this.lastFrame = ts;
+
+      // Hit-stop: кадр замирает на 70 мс после удара. Симуляция и сеть
+      // при этом не сдвигаются — замирает только отрисовка.
+      if (this.hitStop > 0) {
+        this.hitStop = Math.max(0, this.hitStop - dt);
+        if (!document.hidden && (ts - this.lastRender >= this.renderInterval || !this.lastRender)) {
+          this.render();
+          this.lastRender = ts;
+        }
+        this.raf = requestAnimationFrame(this.frameBound);
+        return;
+      }
+
       this.update(dt);
-      this.render();
+      // На маломощных устройствах ограничиваем только частоту отрисовки.
+      // Игровая логика и фиксированная физика продолжают обновляться каждый RAF.
+      if (!document.hidden && (ts - this.lastRender >= this.renderInterval || !this.lastRender)) {
+        this.render();
+        this.lastRender = ts;
+      }
       this.raf = requestAnimationFrame(this.frameBound);
     }
 
     update(dt) {
-      this.time += dt;
+      // Замедление после смерти: плавно возвращается к нормальной скорости.
+      const slowLeft = this.slowUntil - now();
+      const slow = slowLeft > 0
+        ? lerp(0.3, 1, smooth(clamp(1 - slowLeft / 380, 0, 1)))
+        : 1;
+      this.slowScale = slow;
+      const vdt = dt * slow;
+
+      this.time += vdt;
       this.shake = Math.max(0, this.shake - dt * 2.4);
       this.flash = Math.max(0, this.flash - dt * 1.8);
       this.rollbackFlash = Math.max(0, this.rollbackFlash - dt);
+      this.zoomPunch = Math.max(0, this.zoomPunch - dt * 5.5);
+      this.birdSmoothRot += (this.me.rot - this.birdSmoothRot) * Math.min(1, vdt * 9);
 
       if (this.state === STATE.MENU || this.state === STATE.LOBBY) {
         this.menuScroll += dt * (this.state === STATE.MENU ? 42 : 22);
@@ -4172,20 +4796,45 @@
       }
       this.dayFactor += (this.targetNight - this.dayFactor) * Math.min(1, dt * 1.5);
 
-      this.particles.update(dt);
+      // Частицы — чисто визуальные: не тратим CPU на их симуляцию,
+      // пока вкладка скрыта. Физика и сетевое состояние продолжают обновляться.
+      if (!document.hidden) {
+        this.particles.update(vdt);
+        this.updateFloaters(vdt);
+        this.updateAmbient(vdt);
+      }
       this.updatePeerView(dt);
+
+      if (this.state === STATE.PLAY && this.me.alive && this.settings.effects !== false) {
+        this.trailAcc += vdt;
+        if (this.trailAcc > 0.085 && Math.abs(this.me.vy) > 90) {
+          this.trailAcc = 0;
+          const sk = SPECIES[this.me.species] || SPECIES.ara;
+          this.particles.trail(BIRD_X - 16, this.me.y + 3, sk.wingAccent);
+        }
+      }
 
       if (this.state === STATE.COUNTDOWN) this.updateCountdown();
 
       if (this.state === STATE.PLAY) {
-        this.acc += dt;
+        this.acc += vdt;
         let guard = 0;
         while (this.acc >= FIXED_DT && guard++ < 10) {
           this.acc -= FIXED_DT;
           this.fixedStep();
         }
       } else if (this.state === STATE.ROUND || this.state === STATE.MATCH) {
-        if (!this.me.alive) this.me.step(Math.min(dt, 0.05));
+        if (!this.me.alive) this.me.step(Math.min(vdt, 0.05));
+      }
+
+      // Результат показываем после короткой анимации падения.
+      if (this.finishAt) {
+        if (this.state === STATE.PLAY && now() >= this.finishAt) {
+          this.finishAt = 0;
+          if (this.mode === 'solo' || this.mode === 'daily') this.finishSolo();
+        } else if (this.state !== STATE.PLAY) {
+          this.finishAt = 0;
+        }
       }
 
       if (this.resolveAt && now() >= this.resolveAt) this.resolveRound();
@@ -4227,18 +4876,68 @@
         Math.floor((this.me.distance - FIRST_PIPE - PIPE_W) / SPACING) + 1
       );
       if (passed > this.me.pipes) {
+        const previous = this.me.pipes;
+        const newMilestones = Math.floor(passed / 5) - Math.floor(previous / 5);
         this.me.pipes = passed;
-        this.me.score += 1;
+        this.me.score += (passed - previous) + newMilestones;
         if (!silent) {
           this.audio.point();
           this.ui.bump('me');
           this.particles.sparkle(BIRD_X + 8, this.me.y - 8, '#ffe9a3');
+          this.spawnFloater('+1', BIRD_X + 24, this.me.y - 24, '#ffe9a3');
+          this.zoomPunch = Math.min(1, this.zoomPunch + 0.42);
+          if (newMilestones > 0) {
+            this.audio.bonus(2);
+            this.ui.showBanner('Серия из 5 труб! Бонус +1', 950);
+            this.zoomPunch = Math.min(1.3, this.zoomPunch + 0.5);
+          }
+        }
+
+        // Пролёт впритирку: награда за риск и повод сыграть ещё раз.
+        const pg = this.pipeField.get(passed - 1);
+        const room = Math.min(this.me.y - pg.topHeight(), pg.bottomY() - this.me.y) - BIRD_R;
+        if (room >= 0 && room <= 9) {
+          this.me.score += 1;
+          if (!silent) {
+            this.spawnFloater('+1 впритирку', BIRD_X + 16, this.me.y - 42, '#a8f0ff');
+            this.particles.sparkle(BIRD_X + 8, this.me.y, '#9fe8ff');
+            this.audio.bonus(1);
+            this.zoomPunch = Math.min(1.2, this.zoomPunch + 0.45);
+          }
         }
       }
 
       const rng = this.pipeField.range(this.me.distance);
       for (let i = rng.from; i <= rng.to; i++) {
         const p = this.pipeField.get(i);
+
+        // Точное прохождение через золотое кольцо приносит бонусные очки.
+        // Отрицательный ключ хранит прохождение кольца в snapshot Set.
+        const ringKey = -(i + 1);
+        if (p.ring && !this.me.collected.has(ringKey)) {
+          const ringDx = p.x + PIPE_W / 2 - this.me.distance;
+          if (ringDx <= SPEED * FIXED_DT + 8 && ringDx >= -8) {
+            this.me.collected.add(ringKey);
+            if (Math.abs(this.me.y - p.ringY) <= 25) {
+              this.me.ringStreak++;
+              const reward = 5 + Math.min(10, (this.me.ringStreak - 1) * 2);
+              this.me.score += reward;
+              if (!silent) {
+                this.audio.bonus(2);
+                const combo = this.me.ringStreak > 1 ? ` · КОМБО x${this.me.ringStreak}` : '';
+                this.ui.showBanner(`ИДЕАЛЬНЫЙ ПРОЛЁТ! +${reward}${combo}`, 1050);
+                this.particles.sparkle(BIRD_X, this.me.y, '#ffe45e');
+                this.particles.sparkle(BIRD_X - 10, this.me.y - 8, '#fff2a6');
+                this.spawnFloater('+' + reward, BIRD_X + 8, this.me.y - 30, '#ffe45e', true);
+                this.zoomPunch = Math.min(1.4, this.zoomPunch + 0.8);
+              }
+            } else {
+              this.me.ringStreak = 0;
+              if (!silent) this.ui.showBanner('Кольцо упущено — серия сброшена', 650);
+            }
+          }
+        }
+
         if (!p.fruit || this.me.collected.has(i)) continue;
         const dx = p.x + PIPE_W / 2 - this.me.distance;
         const dy = p.fy - this.me.y;
@@ -4255,6 +4954,8 @@
           if (!silent) {
             this.audio.bonus(2);
             this.ui.showBanner('Манго +3', 700);
+            this.spawnFloater('+3', BIRD_X + 16, this.me.y - 30, '#ff9f1c');
+            this.zoomPunch = Math.min(1.2, this.zoomPunch + 0.55);
           }
         } else if (p.fruit === 3) {
           this.me.score += 1;
@@ -4262,10 +4963,16 @@
           if (!silent) {
             this.audio.star();
             this.ui.showBanner('Неуязвимость 3 с', 1000);
+            this.spawnFloater('неуязвим', BIRD_X + 10, this.me.y - 32, '#8fe8ff', true);
+            this.zoomPunch = Math.min(1.3, this.zoomPunch + 0.65);
           }
         } else {
           this.me.score += 1;
-          if (!silent) this.audio.bonus(1);
+          if (!silent) {
+            this.audio.bonus(1);
+            this.spawnFloater('+1', BIRD_X + 16, this.me.y - 28, '#ffd166');
+            this.zoomPunch = Math.min(1, this.zoomPunch + 0.4);
+          }
         }
       }
     }
@@ -4350,7 +5057,7 @@
       const c = $('#logo-canvas');
       if (!c) return;
       const ctx = c.getContext('2d');
-      const dpr = Math.min(2, window.devicePixelRatio || 1);
+      const dpr = Math.min(this.maxDpr || (this.lowPower ? 1 : 1.5), window.devicePixelRatio || 1);
       if (c.width !== 180 * dpr) {
         c.width = 180 * dpr;
         c.height = 120 * dpr;
@@ -4373,7 +5080,26 @@
       const scroll = inMenu ? this.menuScroll : this.me.distance;
       const night = this.dayFactor;
 
+      // Палитра биома зависит от числа пройденных труб. В меню она
+      // медленно перебирает биомы, чтобы фон не был статичной картинкой.
+      const biome = this.applyPalette(inMenu ? Math.floor(this.menuScroll / 26) : this.me.pipes);
+      if (!inMenu && this.state === STATE.PLAY && this.me.alive && !this.rollingBack) {
+        if (this.biomeIndex >= 0 && biome.idx !== this.biomeIndex) {
+          this.ui.showBanner('Биом · ' + BIOMES[biome.idx].name, 1200);
+        }
+        this.biomeIndex = biome.idx;
+      }
+
       ctx.save();
+      // Мягкий zoom-punch на очко: кадр «дышит» вместе с попаданием.
+      if (this.zoomPunch > 0.001) {
+        const z = 1 + this.zoomPunch * 0.011;
+        const cx = BIRD_X;
+        const cy = clamp(this.me.y, 0, GROUND_Y);
+        ctx.translate(cx, cy);
+        ctx.scale(z, z);
+        ctx.translate(-cx, -cy);
+      }
       if (this.shake > 0.001) {
         const s = this.shake * 7;
         ctx.translate(rand(-s, s), rand(-s, s));
@@ -4382,9 +5108,12 @@
       this.drawSky(ctx, night);
       this.drawStars(ctx, night);
       this.drawSunMoon(ctx, night, scroll);
+      this.drawAmbientSky(ctx, night, scroll);
       this.drawRidge(ctx, scroll * 0.045, 0.045, 486, 96, 'mountainFar', night, 130);
       this.drawRidge(ctx, scroll * 0.09, 0.09, 512, 128, 'mountainNear', night, 96);
+      this.drawHazeBand(ctx, 430, 150);
       this.drawJungle(ctx, scroll * 0.17, night);
+      this.drawHazeBand(ctx, 500, 130);
       this.drawMidLeaves(ctx, scroll * 0.34, night);
 
       if (!inMenu) {
@@ -4398,6 +5127,8 @@
 
       this.drawGround(ctx, scroll, night);
       this.particles.draw(ctx);
+      this.drawFloaters(ctx);
+      this.drawAmbientFront(ctx, night);
       this.drawForeground(ctx, scroll, night);
 
       if (night > 0.01) {
@@ -4416,12 +5147,26 @@
     }
 
     drawSky(ctx, night) {
-      const g = ctx.createLinearGradient(0, 0, 0, GROUND_Y + 40);
-      g.addColorStop(0, col('skyTop', night));
-      g.addColorStop(0.62, col('skyBot', night));
-      g.addColorStop(1, col('skyBot', night));
-      ctx.fillStyle = g;
-      ctx.fillRect(0, 0, VW, GROUND_Y + 40);
+      // Градиент не пересоздаётся каждый кадр: кэш обновляется при заметном
+      // изменении освещения или размера игрового поля.
+      const level = Math.round(clamp(night, 0, 1) * 20) / 20;
+      const key = `${this.palCacheKey}:${Math.ceil(VW)}:${level}`;
+      if (!this.skyCache || this.skyCacheKey !== key) {
+        const cache = document.createElement('canvas');
+        cache.width = Math.max(1, Math.ceil(VW));
+        cache.height = Math.max(1, Math.ceil(GROUND_Y + 40));
+        const c = cache.getContext('2d');
+        const gradient = c.createLinearGradient(0, 0, 0, GROUND_Y + 40);
+        gradient.addColorStop(0, col('skyTop', level));
+        gradient.addColorStop(0.62, col('skyBot', level));
+        gradient.addColorStop(1, col('skyBot', level));
+        c.fillStyle = gradient;
+        c.fillRect(0, 0, cache.width, cache.height);
+        this.skyCache = cache;
+        this.skyCacheKey = key;
+      }
+      // Небольшой запас по краям, чтобы zoom-punch не открывал полосы.
+      ctx.drawImage(this.skyCache, -8, -8, VW + 16, GROUND_Y + 56);
     }
 
     drawStars(ctx, night) {
@@ -4438,6 +5183,28 @@
       ctx.restore();
     }
 
+    createGlowCache() {
+      // Не создаём два радиальных градиента на каждом кадре: свечение
+      // солнца и луны заранее растрируется и затем переиспользуется.
+      const make = (size, inner, middle) => {
+        const canvas = document.createElement('canvas');
+        canvas.width = canvas.height = size;
+        const c = canvas.getContext('2d');
+        const center = size / 2;
+        const gradient = c.createRadialGradient(center, center, 2, center, center, center);
+        gradient.addColorStop(0, inner);
+        if (middle) gradient.addColorStop(0.45, middle);
+        gradient.addColorStop(1, 'rgba(0,0,0,0)');
+        c.fillStyle = gradient;
+        c.fillRect(0, 0, size, size);
+        return canvas;
+      };
+      this.glowCache = {
+        sun: make(164, 'rgba(255,244,190,0.55)', 'rgba(255,224,140,0.16)'),
+        moon: make(140, 'rgba(210,232,255,0.4)', null)
+      };
+    }
+
     drawSunMoon(ctx, night, scroll) {
       const x = VW * 0.76 - ((scroll * 0.012) % 90);
       const y = 118 + Math.sin(this.time * 0.25) * 3;
@@ -4445,14 +5212,8 @@
       if (night < 0.98) {
         ctx.save();
         ctx.globalAlpha = 1 - night;
-        const glow = ctx.createRadialGradient(x, y, 8, x, y, 82);
-        glow.addColorStop(0, 'rgba(255,244,190,0.55)');
-        glow.addColorStop(0.45, 'rgba(255,224,140,0.16)');
-        glow.addColorStop(1, 'rgba(255,224,140,0)');
-        ctx.fillStyle = glow;
-        ctx.beginPath();
-        ctx.arc(x, y, 82, 0, TAU);
-        ctx.fill();
+        if (!this.glowCache) this.createGlowCache();
+        ctx.drawImage(this.glowCache.sun, x - 82, y - 82, 164, 164);
         ctx.fillStyle = '#fff2b8';
         ctx.beginPath();
         ctx.arc(x, y, 27, 0, TAU);
@@ -4463,13 +5224,8 @@
       if (night > 0.02) {
         ctx.save();
         ctx.globalAlpha = night;
-        const glow = ctx.createRadialGradient(x + 18, y + 8, 6, x + 18, y + 8, 70);
-        glow.addColorStop(0, 'rgba(210,232,255,0.4)');
-        glow.addColorStop(1, 'rgba(210,232,255,0)');
-        ctx.fillStyle = glow;
-        ctx.beginPath();
-        ctx.arc(x + 18, y + 8, 70, 0, TAU);
-        ctx.fill();
+        if (!this.glowCache) this.createGlowCache();
+        ctx.drawImage(this.glowCache.moon, x + 18 - 70, y + 8 - 70, 140, 140);
         ctx.fillStyle = '#e8f1ff';
         ctx.beginPath();
         ctx.arc(x + 18, y + 8, 23, 0, TAU);
@@ -4624,6 +5380,21 @@
         this.drawBambooCap(ctx, sx, topH, night, true);
         this.drawBambooCap(ctx, sx, botY, night, false);
 
+        // Воздушная перспектива: дальние трубы слегка «растворяются»
+        // в фоне, но остаются достаточно контрастными для чтения.
+        if (!this.lowPower) {
+          const dx = Math.abs(item.sx + PIPE_W / 2 - BIRD_X);
+          const depth = clamp(dx / (VW * 1.15), 0, 1);
+          const haze = depth * depth * 0.16;
+          if (haze > 0.012) {
+            ctx.fillStyle = col('skyBot', night, haze);
+            roundRect(ctx, sx - 6, -24, PIPE_W + 12, topH + 32, 12);
+            ctx.fill();
+            roundRect(ctx, sx - 6, botY - 8, PIPE_W + 12, GROUND_Y - botY + 16, 12);
+            ctx.fill();
+          }
+        }
+
         this.drawPipeLeaves(ctx, sx + PIPE_W * 0.5, topH - 4, night, p.sway, true);
         this.drawPipeLeaves(ctx, sx + PIPE_W * 0.5, botY + 4, night, p.sway + 1.6, false);
       }
@@ -4631,18 +5402,21 @@
 
     drawBamboo(ctx, x, y, w, h, night) {
       if (h <= 0) return;
+      // Трубы — игровой слой: ночью темнеем только частично, иначе
+      // тёмный бамбук сливается с фоном и читается хуже.
+      const bn = night * 0.62;
       const g = ctx.createLinearGradient(x, 0, x + w, 0);
-      g.addColorStop(0, col('bambooDark', night));
-      g.addColorStop(0.22, col('bamboo', night));
-      g.addColorStop(0.52, col('bambooLight', night));
-      g.addColorStop(0.82, col('bamboo', night));
-      g.addColorStop(1, col('bambooDark', night));
+      g.addColorStop(0, col('bambooDark', bn));
+      g.addColorStop(0.22, col('bamboo', bn));
+      g.addColorStop(0.52, col('bambooLight', bn));
+      g.addColorStop(0.82, col('bamboo', bn));
+      g.addColorStop(1, col('bambooDark', bn));
       ctx.fillStyle = g;
       roundRect(ctx, x, y, w, h, 12);
       ctx.fill();
 
       ctx.save();
-      ctx.strokeStyle = col('bambooDark', night, 0.65);
+      ctx.strokeStyle = col('bambooDark', bn, 0.65);
       ctx.lineWidth = 2.5;
       for (let ny = y + 30; ny < y + h - 8; ny += 46) {
         ctx.beginPath();
@@ -4659,7 +5433,7 @@
       ctx.restore();
 
       // блик
-      ctx.fillStyle = col('bambooLight', night, 0.45);
+      ctx.fillStyle = col('bambooLight', bn, 0.45);
       roundRect(ctx, x + 7, y + 4, 7, Math.max(0, h - 8), 4);
       ctx.fill();
     }
@@ -4668,18 +5442,39 @@
       const w = PIPE_W + 12;
       const h = 26;
       const y = isTop ? edgeY - h + 6 : edgeY - 6;
+      const bn = night * 0.62;
       const g = ctx.createLinearGradient(x - 6, 0, x + w, 0);
-      g.addColorStop(0, col('bambooDark', night));
-      g.addColorStop(0.3, col('bambooLight', night));
-      g.addColorStop(0.7, col('bamboo', night));
-      g.addColorStop(1, col('bambooDark', night));
+      g.addColorStop(0, col('bambooDark', bn));
+      g.addColorStop(0.3, col('bambooLight', bn));
+      g.addColorStop(0.7, col('bamboo', bn));
+      g.addColorStop(1, col('bambooDark', bn));
       ctx.fillStyle = g;
       roundRect(ctx, x - 6, y, w, h, 9);
       ctx.fill();
-      ctx.strokeStyle = col('bambooDark', night, 0.5);
+      ctx.strokeStyle = col('bambooDark', bn, 0.5);
       ctx.lineWidth = 2;
       roundRect(ctx, x - 6, y, w, h, 9);
       ctx.stroke();
+
+      // Контактная тень под шапкой: стык перестаёт выглядеть плоским.
+      ctx.save();
+      ctx.globalAlpha = 0.34;
+      ctx.fillStyle = col('bambooDark', bn);
+      ctx.beginPath();
+      ctx.ellipse(x - 6 + w / 2, isTop ? y + h + 1 : y - 1, w * 0.44, 4.5, 0, 0, TAU);
+      ctx.fill();
+      ctx.restore();
+
+      // Светлая кромка сверху шапки.
+      ctx.save();
+      ctx.globalAlpha = 0.4;
+      ctx.strokeStyle = 'rgba(255,255,255,0.8)';
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      ctx.moveTo(x - 3, y + 3);
+      ctx.quadraticCurveTo(x - 6 + w / 2, y - 1.5, x + w + 3, y + 3);
+      ctx.stroke();
+      ctx.restore();
     }
 
     drawPipeLeaves(ctx, cx, cy, night, phase, up) {
@@ -4705,11 +5500,44 @@
       const list = this.pipeField.visible(this.me.distance);
       for (const item of list) {
         const p = item.pipe;
-        if (!p.fruit || this.me.collected.has(p.index)) continue;
-        const x = item.sx + PIPE_W / 2;
-        const y = p.fy + Math.sin(this.time * 2 + p.index) * 3;
-        this.drawFruit(ctx, x, y, p.fruit, night);
+        if (p.fruit && !this.me.collected.has(p.index)) {
+          const x = item.sx + PIPE_W / 2;
+          const y = p.fy + Math.sin(this.time * 2 + p.index) * 3;
+          this.drawFruit(ctx, x, y, p.fruit, night);
+        }
+
+        const ringKey = -(p.index + 1);
+        if (p.ring && !this.me.collected.has(ringKey)) {
+          const x = item.sx + PIPE_W / 2;
+          const y = p.ringY + Math.sin(this.time * 2.4 + p.index) * 2;
+          this.drawGoldenRing(ctx, x, y, night);
+        }
       }
+    }
+
+    drawGoldenRing(ctx, x, y, night) {
+      ctx.save();
+      ctx.translate(x, y);
+      ctx.rotate(Math.sin(this.time * 1.8) * 0.08);
+      ctx.shadowColor = '#ffd84a';
+      ctx.shadowBlur = this.lowPower ? 4 : 10;
+      ctx.strokeStyle = '#fff1a6';
+      ctx.lineWidth = 5;
+      ctx.beginPath();
+      ctx.ellipse(0, 0, 15, 21, 0, 0, TAU);
+      ctx.stroke();
+      ctx.shadowBlur = 0;
+      ctx.strokeStyle = '#e7a91d';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.ellipse(0, 0, 10, 16, 0, 0, TAU);
+      ctx.stroke();
+      ctx.fillStyle = '#fff4bd';
+      ctx.globalAlpha = 0.85;
+      ctx.beginPath();
+      ctx.arc(-5, -12, 2.2, 0, TAU);
+      ctx.fill();
+      ctx.restore();
     }
 
     drawFruit(ctx, x, y, kind, night) {
@@ -4767,12 +5595,15 @@
       const y = this.me.y;
       const s = SPECIES[this.me.species] || SPECIES.ara;
 
-      // тень на земле
+      // Тень сжимается и бледнеет с высотой — так читается дистанция
+      // до земли без дополнительных подсказок.
+      const height = clamp((GROUND_Y - y) / GROUND_Y, 0, 1);
+      const shrink = 1 - height * 0.42;
       ctx.save();
-      ctx.globalAlpha = 0.16;
+      ctx.globalAlpha = 0.2 * (1 - height * 0.72) + 0.02;
       ctx.fillStyle = '#000';
       ctx.beginPath();
-      ctx.ellipse(x + 4, GROUND_Y - 2, 26, 6, 0, 0, TAU);
+      ctx.ellipse(x + 4, GROUND_Y - 2, 26 * shrink, 6 * shrink, 0, 0, TAU);
       ctx.fill();
       ctx.restore();
 
@@ -4789,7 +5620,9 @@
 
       drawParrot(ctx, x, y, this.me.rot, this.me.species, this.me.wing, {
         scale: 1,
-        wingAmp: 0.42 + this.me.wingKick * 0.75
+        wingAmp: 0.42 + this.me.wingKick * 0.75,
+        squash: this.me.wingKick,
+        lag: this.me.rot - this.birdSmoothRot
       });
     }
 
@@ -4863,6 +5696,7 @@
     }
 
     drawForeground(ctx, scroll, night) {
+      this.drawVines(ctx, scroll, night);
       ctx.save();
       ctx.fillStyle = col('leafFront', night);
       ctx.globalAlpha = 0.95;
@@ -4872,13 +5706,61 @@
       ctx.restore();
     }
 
+    drawVines(ctx, scroll, night) {
+      if (this.lowPower) return;
+      if (this.state === STATE.MENU || this.state === STATE.LOBBY) return;
+      // Лиана пересекает кадр примерно раз в 6 секунд. Полупрозрачная,
+      // поэтому не мешает читать трубы, но добавляет глубину.
+      const period = 860;
+      const idx = Math.floor((scroll + 260) / period);
+      const local = ((scroll + 260) % period) / period;
+      if (local < 0.1 || local > 0.62) return;
+      const t = (local - 0.1) / 0.52;
+      const fromLeft = (hashString('vine' + idx) & 1) === 0;
+      const x0 = (fromLeft ? 42 : VW - 42) + (fromLeft ? 1 : -1) * t * (VW - 84);
+      const sway = Math.sin(this.time * 1.3 + idx) * 9;
+      const len = VH * (0.26 + (hashString('vlen' + idx) % 12) / 100);
+      ctx.save();
+      ctx.strokeStyle = col('leafFront', night, 0.55);
+      ctx.lineWidth = 3.2;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(x0, -10);
+      ctx.quadraticCurveTo(x0 + sway, len * 0.55, x0 + sway * 1.6, len);
+      ctx.stroke();
+      for (let i = 1; i <= 4; i++) {
+        const p = i / 5;
+        const px = x0 + sway * p * 1.2;
+        const py = len * p;
+        const dir = i % 2 ? 1 : -1;
+        ctx.save();
+        ctx.translate(px, py);
+        ctx.rotate(dir * (0.5 + Math.sin(this.time * 1.6 + i) * 0.12));
+        ctx.fillStyle = col('leafFront', night, 0.5);
+        ctx.beginPath();
+        ctx.ellipse(16, 0, 18, 6, 0, 0, TAU);
+        ctx.fill();
+        ctx.restore();
+      }
+      ctx.restore();
+    }
+
     drawVignette(ctx) {
-      const g = ctx.createRadialGradient(VW / 2, VH / 2, VH * 0.32, VW / 2, VH / 2, VH * 0.85);
-      g.addColorStop(0, 'rgba(0,0,0,0)');
-      g.addColorStop(0.75, 'rgba(0,0,0,0.08)');
-      g.addColorStop(1, 'rgba(0,0,0,0.38)');
-      ctx.fillStyle = g;
-      ctx.fillRect(0, 0, VW, VH);
+      // Затемнение — полностью статичный слой, поэтому рисуем его из кэша.
+      if (!this.vignetteCache) {
+        const cache = document.createElement('canvas');
+        cache.width = Math.max(1, Math.ceil(VW));
+        cache.height = Math.max(1, Math.ceil(VH));
+        const c = cache.getContext('2d');
+        const gradient = c.createRadialGradient(VW / 2, VH / 2, VH * 0.32, VW / 2, VH / 2, VH * 0.85);
+        gradient.addColorStop(0, 'rgba(0,0,0,0)');
+        gradient.addColorStop(0.75, 'rgba(0,0,0,0.08)');
+        gradient.addColorStop(1, 'rgba(0,0,0,0.38)');
+        c.fillStyle = gradient;
+        c.fillRect(0, 0, cache.width, cache.height);
+        this.vignetteCache = cache;
+      }
+      ctx.drawImage(this.vignetteCache, 0, 0, VW, VH);
     }
   }
 
