@@ -2,7 +2,7 @@
    Кэширует оболочку игры, чтобы приложение ставилось как PWA и запускалось
    офлайн. Данные сети (WebRTC/MQTT) не кэшируются. */
 
-const VERSION = 'parrotflap-v11';
+const VERSION = 'parrotflap-v12';
 const ASSETS = [
   './',
   './index.html',

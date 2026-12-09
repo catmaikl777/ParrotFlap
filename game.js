@@ -141,6 +141,18 @@
   };
 
   const APP_ID = 'parrotflap.p2p.duel.v1';
+  // Публичные MQTT-релеи для сигнализации WebRTC. test.mosquitto.org
+  // из списка Trystero убран: он часто недоступен и засорял консоль.
+  const SIGNAL_RELAYS = [
+    'wss://broker.emqx.io:8084/mqtt',
+    'wss://broker.hivemq.com:8884/mqtt',
+    'wss://public:public@public.cloud.shiftr.io'
+  ];
+  const RELAY_CONFIG = {
+    urls: SIGNAL_RELAYS,
+    redundancy: 3,
+    warnOnRelayFailure: false
+  };
   const SETTINGS_KEY = 'parrotflap.settings.v2';
   const LB_KEY = 'parrotflap.lb.v2';
 
@@ -1879,7 +1891,7 @@
         appId: APP_ID,
         maxUsers: 2,
         identity: fresh ? 'none' : 'local',
-        relayConfig: { redundancy: 3, warnOnRelayFailure: false }
+        relayConfig: RELAY_CONFIG
       };
 
       try {
@@ -2320,7 +2332,7 @@
   const CLOUD_BROKERS = [
     'wss://broker.emqx.io:8084/mqtt',
     'wss://broker.hivemq.com:8884/mqtt',
-    'wss://public.cloud.shiftr.io'
+    'wss://public:public@public.cloud.shiftr.io'
   ];
 
   // Общая база рейтинга: один узел на всех игроков. Пишем только свою запись
@@ -2971,7 +2983,10 @@
     async join() {
       if (!this.joinRoomFn || this.room) return;
       try {
-        const room = this.joinRoomFn({ appId: 'parrotflap.p2p.duel.lobby.v1' }, 'world');
+        const room = this.joinRoomFn({
+          appId: 'parrotflap.p2p.duel.lobby.v1',
+          relayConfig: RELAY_CONFIG
+        }, 'world');
         this.room = room;
         this.act = room.makeAction('pf-lobby');
         this.act.onMessage(data => this.onMessage(data));
