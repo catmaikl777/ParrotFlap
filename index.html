@@ -39,6 +39,10 @@
           <strong id="hud-score-opp">0</strong>
         </div>
       </div>
+      <div id="hud-goal" class="hud-goal" hidden>
+        <div class="goal-head"><span id="hud-goal-label">до скина</span><span id="hud-goal-value"></span></div>
+        <div class="goal-bar"><i id="hud-goal-fill"></i></div>
+      </div>
       <div id="hud-combo" class="hud-combo" hidden><b>×2</b><small>комбо</small></div>
       <div class="hud-net" id="hud-net">
         <span class="net-chip" id="hud-ping">— ms</span>
@@ -79,10 +83,23 @@
             <span class="big-btn-title">Онлайн-дуэль</span>
             <span class="big-btn-sub">по коду комнаты, без сервера</span>
           </button>
+          <button id="btn-quick" class="big-btn" type="button">
+            <span class="big-btn-title">Быстрая дуэль</span>
+            <span class="big-btn-sub">найти соперника в один клик</span>
+          </button>
           <button id="btn-leaderboard" class="big-btn" type="button">
             <span class="big-btn-title">Личный зал славы</span>
             <span class="big-btn-sub">топ-10 и история матчей</span>
           </button>
+        </div>
+
+        <div class="daily-card" id="daily-card">
+          <div class="daily-head">
+            <span class="daily-title">Сегодня</span>
+            <span class="mini-badge" id="streak-badge">серия 0</span>
+            <span class="mini-badge accent" id="feather-badge">0 перьев</span>
+          </div>
+          <div id="mission-list" class="mission-list"></div>
         </div>
 
         <div class="menu-bottom">
@@ -169,11 +186,16 @@
       <div class="panel center">
         <span class="result-kicker" id="round-kicker">Раунд 1</span>
         <h2 id="round-title">Победа</h2>
+        <div id="round-medal" class="round-medal" hidden></div>
         <p id="round-sub" class="panel-sub">Ты продержался дольше</p>
         <div class="duel-score">
           <div class="duel-side"><span>Ты</span><strong id="round-score-me">0</strong></div>
           <div class="duel-vs">:</div>
           <div class="duel-side"><span id="round-opp-label">Соперник</span><strong id="round-score-opp">0</strong></div>
+        </div>
+        <div id="round-goal" class="round-goal" hidden>
+          <div class="goal-head"><span id="round-goal-label"></span><span id="round-goal-value"></span></div>
+          <div class="goal-bar"><i id="round-goal-fill"></i></div>
         </div>
         <div class="series-track" id="series-track"></div>
         <button id="btn-rematch" class="primary wide-btn" type="button">Реванш</button>
@@ -261,6 +283,21 @@
           </div>
         </div>
         <div class="field">
+          <span class="label">Шлейф <small class="balance" id="feather-balance">0 перьев</small></span>
+          <div class="species-row cosmetics-row" id="set-trail"></div>
+        </div>
+        <div class="field">
+          <span class="label">Рамка результата</span>
+          <div class="species-row cosmetics-row" id="set-frame"></div>
+        </div>
+        <div class="field">
+          <span class="label">Вибрация</span>
+          <div class="segmented" id="set-haptics">
+            <button data-haptics-value="on" type="button">Включена</button>
+            <button data-haptics-value="off" type="button">Выключена</button>
+          </div>
+        </div>
+        <div class="field">
           <label for="set-name">Имя в дуэли</label>
           <input id="set-name" type="text" maxlength="14" autocomplete="off" placeholder="Попугай">
         </div>
@@ -278,6 +315,9 @@
           <li><b>Фрукты:</b> банан +1, манго +3, звезда — 3 секунды неуязвимости.</li>
           <li><b>Золотое кольцо:</b> точный пролёт через центр даёт +5 и комбо — каждое следующее кольцо подряд дороже.</li>
           <li><b>Впритирку:</b> пролёт вплотную к кромке трубы даёт дополнительное очко.</li>
+          <li><b>Рекорд:</b> линия в мире отмечает лучшую дистанцию. Пересеки её — и получишь отдельный всплеск.</li>
+          <li><b>Задания дня:</b> три цели в меню; за них дают перья. Перья тратятся на шлейф и рамку результата.</li>
+          <li><b>Скины:</b> открываются по личному рекорду — 3, 20 и 35 очков.</li>
           <li><b>Дуэль:</b> оба летят одновременно. Побеждает тот, кто продержался дольше. Если разница меньше 50 мс — ничья.</li>
           <li><b>Синхронные трубы:</b> одинаковый seed и сдвиг по дистанции — видно, кто кого догоняет.</li>
           <li><b>Связь:</b> прямой WebRTC-канал. Свой попугай управляется мгновенно, соперник сглаживается интерполяцией.</li>

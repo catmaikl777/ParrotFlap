@@ -149,7 +149,10 @@
     muted: false,
     species: 'ara',
     name: '',
-    effects: true
+    effects: true,
+    trail: 'species',
+    frame: 'none',
+    haptics: true
   };
 
   /* ============================ звук ============================== */
@@ -164,11 +167,25 @@
       this.noiseBuf = null;
       this.musicOn = false;
       this.samples = {};
+      this.rawSamples = {};
       this.samplesLoading = false;
+      this.samplesLoaded = false;
       this.bgm = document.getElementById('bgm');
       if (this.bgm) {
         this.bgm.loop = true;
         this.bgm.volume = settings.muted ? 0 : 0.3;
+      }
+      // Начинаем качать flap/defeat сразу, чтобы к первому тапу
+      // играли именно файлы, а не синтезированные аналоги.
+      this.prefetch();
+    }
+
+    prefetch() {
+      const urls = { flap: 'sounds/flap.mp3', defeat: 'sounds/defeat.mp3' };
+      for (const key in urls) {
+        this.rawSamples[key] = fetch(urls[key])
+          .then(res => (res && res.ok ? res.arrayBuffer() : null))
+          .catch(() => null);
       }
     }
 
@@ -212,19 +229,25 @@
     // Звуки из папки sounds/. Если fetch/decode не удался (например, file://
     // с запретом CORS), остаются синтезированные аналоги.
     async loadSamples() {
-      if (this.samplesLoading) return;
+      if (this.samplesLoading || this.samplesLoaded) return;
       this.samplesLoading = true;
       const ctx = this.ctx;
-      if (!ctx) return;
+      if (!ctx) {
+        this.samplesLoading = false;
+        return;
+      }
       const list = [
         ['flap', 'sounds/flap.mp3'],
         ['defeat', 'sounds/defeat.mp3']
       ];
       for (const [key, url] of list) {
         try {
-          const res = await fetch(url);
-          if (!res.ok) continue;
-          const data = await res.arrayBuffer();
+          let data = this.rawSamples[key] ? await this.rawSamples[key] : null;
+          if (!data) {
+            const res = await fetch(url);
+            if (!res.ok) continue;
+            data = await res.arrayBuffer();
+          }
           this.samples[key] = await new Promise((resolve, reject) => {
             const p = ctx.decodeAudioData(data, resolve, reject);
             if (p && typeof p.then === 'function') p.then(resolve).catch(reject);
@@ -233,6 +256,8 @@
           /* тихо живём на синтезе */
         }
       }
+      this.samplesLoading = false;
+      this.samplesLoaded = true;
     }
 
     playSample(key, gain, rate) {
@@ -385,6 +410,25 @@
       if (!this.data.session) this.data.session = {
         soloRuns: 0, duels: 0, wins: 0, best: 0, streak: 0, bestStreak: 0
       };
+      if (typeof this.data.feathers !== 'number') this.data.feathers = 0;
+      if (typeof this.data.bestDistance !== 'number') this.data.bestDistance = 0;
+      if (!this.data.dailyDistance || typeof this.data.dailyDistance !== 'object') {
+        this.data.dailyDistance = {};
+      }
+      if (!this.data.dailyStreak || typeof this.data.dailyStreak !== 'object') {
+        this.data.dailyStreak = { last: '', count: 0 };
+      }
+      if (!this.data.missions || typeof this.data.missions !== 'object' || !Array.isArray(this.data.missions.list)) {
+        this.data.missions = { date: '', list: [], bonus: false };
+      }
+      if (!this.data.cosmetics || typeof this.data.cosmetics !== 'object') {
+        this.data.cosmetics = { trails: ['species'], frames: ['none'] };
+      }
+      if (!Array.isArray(this.data.cosmetics.trails)) this.data.cosmetics.trails = ['species'];
+      if (!Array.isArray(this.data.cosmetics.frames)) this.data.cosmetics.frames = ['none'];
+      if (!this.data.week || typeof this.data.week !== 'object') {
+        this.data.week = { key: '', best: 0 };
+      }
       this.newId = null;
       this.tab = 'solo';
     }
@@ -456,6 +500,13 @@
         history: [],
         streaks: [],
         daily: {},
+        dailyDistance: {},
+        dailyStreak: { last: '', count: 0 },
+        missions: { date: '', list: [], bonus: false },
+        cosmetics: { trails: ['species'], frames: ['none'] },
+        feathers: 0,
+        bestDistance: 0,
+        week: { key: '', best: 0 },
         session: { soloRuns: 0, duels: 0, wins: 0, best: 0, streak: 0, bestStreak: 0 }
       };
       this.newId = null;
@@ -493,6 +544,110 @@
     dailyInfo() {
       const t = todayUTC();
       return { t, s: this.dailyBest(t) };
+    }
+
+    addFeathers(n) {
+      const add = Math.max(0, Math.round(n || 0));
+      if (!add) return;
+      this.data.feathers += add;
+      this.save();
+    }
+
+    touchDaily(date) {
+      const d = date || todayUTC();
+      const st = this.data.dailyStreak;
+      if (st.last === d) return st.count;
+      const diff = st.last ? dayDiff(st.last, d) : 999;
+      st.count = diff === 1 ? (st.count || 0) + 1 : 1;
+      st.last = d;
+      this.save();
+      return st.count;
+    }
+
+    effectiveStreak() {
+      const st = this.data.dailyStreak;
+      if (!st || !st.last) return 0;
+      const today = todayUTC();
+      const diff = dayDiff(st.last, today);
+      return diff === 0 || diff === 1 ? st.count || 0 : 0;
+    }
+
+    dailyMissions(date) {
+      const d = date || todayUTC();
+      if (this.data.missions.date !== d || !this.data.missions.list.length) {
+        const rnd = mulberry32(hashString('missions|' + d));
+        const pool = MISSION_POOL.slice();
+        for (let i = pool.length - 1; i > 0; i--) {
+          const j = Math.floor(rnd() * (i + 1));
+          const tmp = pool[i];
+          pool[i] = pool[j];
+          pool[j] = tmp;
+        }
+        const list = pool.slice(0, 3).map((m, i) => {
+          const lvl = i === 0 ? (rnd() < 0.55 ? 0 : 1) : (rnd() < 0.6 ? 1 : 2);
+          const target = m.targets[Math.min(lvl, m.targets.length - 1)];
+          return { id: m.id, target, progress: 0, done: false };
+        });
+        this.data.missions = { date: d, list, bonus: false };
+        this.save();
+      }
+      return this.data.missions;
+    }
+
+    addMissionProgress(stats, date) {
+      const md = this.dailyMissions(date);
+      const completed = [];
+      let changed = false;
+      for (const item of md.list) {
+        if (item.done) continue;
+        const def = MISSION_POOL.find(m => m.id === item.id);
+        if (!def) continue;
+        const add = Math.max(0, Math.round(stats[def.metric] || 0));
+        if (!add) continue;
+        item.progress = Math.min(item.target, item.progress + add);
+        changed = true;
+        if (item.progress >= item.target) {
+          item.done = true;
+          this.data.feathers += MISSION_REWARD;
+          completed.push(item);
+        }
+      }
+      let bonus = false;
+      if (md.list.length && md.list.every(x => x.done) && !md.bonus) {
+        md.bonus = true;
+        this.data.feathers += 10;
+        bonus = true;
+        changed = true;
+      }
+      if (changed) this.save();
+      return { md, completed, bonus };
+    }
+
+    ownsCosmetic(kind, id) {
+      const owned = kind === 'trail' ? this.data.cosmetics.trails : this.data.cosmetics.frames;
+      return owned.includes(id);
+    }
+
+    buyCosmetic(kind, id) {
+      const list = kind === 'trail' ? TRAILS : FRAMES;
+      const item = list.find(x => x.id === id);
+      if (!item) return false;
+      if (this.ownsCosmetic(kind, id)) return true;
+      if (this.data.feathers < item.price) return false;
+      this.data.feathers -= item.price;
+      if (kind === 'trail') this.data.cosmetics.trails.push(id);
+      else this.data.cosmetics.frames.push(id);
+      this.save();
+      return true;
+    }
+
+    bumpWeek(score) {
+      const key = weekKey(Date.now());
+      if (this.data.week.key !== key) this.data.week = { key, best: 0 };
+      if (score > this.data.week.best) {
+        this.data.week.best = score;
+        this.save();
+      }
     }
   }
 
@@ -628,35 +783,163 @@
 
   const SPECIES = {
     ara: {
-      body: '#e63946', bodyLight: '#ff7373', head: '#e63946', wing: '#24549a',
-      wingAccent: '#ffd166', tail: '#2a6fdb', beak: '#e7e2d6', beakLower: '#c9c2b4',
-      cheek: '#f8f2e4'
+      body: '#e0413c', bodyLight: '#ff7f66', bodyDark: '#a41f2f', belly: '#ff9f74',
+      wing: '#2a5faa', wingLight: '#6aa0ec', wingDark: '#163a75',
+      wingAccent: '#ffd166', wingAccentDark: '#dfa62c',
+      tail: '#2a6fdb', tailLight: '#7fb2ff', tailDark: '#16408f',
+      beak: '#ece2cc', beakLight: '#fffaf0', beakDark: '#bfae8e', beakLower: '#b9ab90',
+      cere: '#3b4048', cheek: '#fbf4e4', cheekEdge: '#ddcfb8',
+      eyeRing: '#f7ecda', iris: '#e8b64d', outline: '#521722'
     },
     cockatoo: {
-      body: '#f2ece0', bodyLight: '#fffdf6', head: '#f5f1e7', wing: '#ded2bc',
-      wingAccent: '#ffc93c', tail: '#ece3d2', beak: '#4b4b4b', beakLower: '#3a3a3a',
-      crest: '#ffd166'
+      body: '#f4efe3', bodyLight: '#fffdf8', bodyDark: '#cdbfa5', belly: '#fff8ea',
+      wing: '#e2d6c0', wingLight: '#fbf5e8', wingDark: '#b9aa8e',
+      wingAccent: '#ffd166', wingAccentDark: '#dfa62c',
+      tail: '#e9dfcc', tailLight: '#fff9ee', tailDark: '#b7a88e',
+      beak: '#4a4a4a', beakLight: '#747474', beakDark: '#282828', beakLower: '#333333',
+      cere: '#2c2c2c', cheek: '#ffe2de', cheekEdge: '#e9bab3',
+      eyeRing: '#f0e7d5', iris: '#a9742f', crest: '#ffd166', crestDark: '#e2a331',
+      outline: '#6b5a45'
     },
     grey: {
-      body: '#8d99a6', bodyLight: '#b9c3cc', head: '#8d99a6', wing: '#68707a',
-      wingAccent: '#c0392b', tail: '#c0392b', beak: '#2f2f2f', beakLower: '#232323'
+      body: '#8d99a6', bodyLight: '#cbd4dc', bodyDark: '#535d68', belly: '#b4bec8',
+      wing: '#68727d', wingLight: '#9fa9b4', wingDark: '#414a54',
+      wingAccent: '#c0392b', wingAccentDark: '#8c2418',
+      tail: '#c0392b', tailLight: '#e57a67', tailDark: '#8c2418',
+      beak: '#34393e', beakLight: '#5b6268', beakDark: '#1a1e22', beakLower: '#24282c',
+      cere: '#23272b', cheek: '#eef2f5', cheekEdge: '#c7d0d8',
+      eyeRing: '#e9edf1', iris: '#d6ab54', outline: '#39434c'
     },
     ringneck: {
-      body: '#45a94d', bodyLight: '#8bd66d', head: '#58bd59', wing: '#258444',
-      wingAccent: '#b7df75', tail: '#23834b', beak: '#d94b55', beakLower: '#a82f42',
-      ring: '#262b35', ringAccent: '#e8d5a0'
+      body: '#43b04e', bodyLight: '#93e37c', bodyDark: '#1f6b30', belly: '#a9e98c',
+      wing: '#2b8f46', wingLight: '#63c96f', wingDark: '#17572b',
+      wingAccent: '#d5eda2', wingAccentDark: '#a5c476',
+      tail: '#1f7a45', tailLight: '#59bd77', tailDark: '#10492a',
+      beak: '#df5563', beakLight: '#f7949c', beakDark: '#a12b3d', beakLower: '#8f2334',
+      cere: '#6f2029', cheek: '#b9e99c', cheekEdge: '#89c271',
+      eyeRing: '#f2e8d0', iris: '#e2b84f', ring: '#232935', ringAccent: '#e8d5a0',
+      outline: '#17452a'
     }
   };
+
+  function featherShape(ctx, x, y, angle, len, width) {
+    const c = Math.cos(angle);
+    const s = Math.sin(angle);
+    const nx = -s;
+    const ny = c;
+    const tx = x + c * len;
+    const ty = y + s * len;
+    const mx = x + c * len * 0.55;
+    const my = y + s * len * 0.55;
+    ctx.beginPath();
+    ctx.moveTo(x + nx * width * 0.4, y + ny * width * 0.4);
+    ctx.quadraticCurveTo(mx + nx * width, my + ny * width, tx, ty);
+    ctx.quadraticCurveTo(mx - nx * width * 0.25, my - ny * width * 0.25, x - nx * width * 0.4, y - ny * width * 0.4);
+    ctx.closePath();
+  }
 
   const SPECIES_NAMES = { ara: 'Ара', cockatoo: 'Какаду', grey: 'Жако', ringneck: 'Ожереловый' };
 
   // Скины открываются по личному рекорду: это видимая цель забега,
   // а не просто переключатель цвета в настройках.
-  const SKIN_UNLOCK = { ara: 0, cockatoo: 8, grey: 20, ringneck: 35 };
+  const SKIN_UNLOCK = { ara: 0, cockatoo: 3, grey: 20, ringneck: 35 };
   const SPECIES_ORDER = ['ara', 'cockatoo', 'grey', 'ringneck'];
 
   function skinUnlocked(species, best) {
     return (best || 0) >= (SKIN_UNLOCK[species] || 0);
+  }
+
+  function plural(n, forms) {
+    const a = Math.abs(n) % 100;
+    const b = a % 10;
+    if (a > 10 && a < 20) return forms[2];
+    if (b > 1 && b < 5) return forms[1];
+    if (b === 1) return forms[0];
+    return forms[2];
+  }
+
+  function nextSkin(score) {
+    let best = null;
+    for (const sp of SPECIES_ORDER) {
+      const need = SKIN_UNLOCK[sp] || 0;
+      if (need > (score || 0) && (!best || need < best.need)) {
+        best = { species: sp, name: SPECIES_NAMES[sp], need, prev: 0 };
+      }
+    }
+    if (!best) return null;
+    let prev = 0;
+    for (const sp of SPECIES_ORDER) {
+      const need = SKIN_UNLOCK[sp] || 0;
+      if (need < best.need && need > prev) prev = need;
+    }
+    best.prev = prev;
+    return best;
+  }
+
+  const MISSION_POOL = [
+    { id: 'pipes', metric: 'pipes', targets: [18, 26, 40], text: n => `Пройди ${n} ${plural(n, ['трубу', 'трубы', 'труб'])}` },
+    { id: 'score', metric: 'score', targets: [20, 35, 55], text: n => `Набери ${n} ${plural(n, ['очко', 'очка', 'очков'])} за день` },
+    { id: 'fruits', metric: 'fruits', targets: [4, 6, 9], text: n => `Собери ${n} ${plural(n, ['фрукт', 'фрукта', 'фруктов'])}` },
+    { id: 'rings', metric: 'rings', targets: [1, 2, 3], text: n => `Пройди ${n} ${plural(n, ['кольцо', 'кольца', 'колец'])}` },
+    { id: 'near', metric: 'near', targets: [3, 5, 8], text: n => `Сделай ${n} ${plural(n, ['пролёт', 'пролёта', 'пролётов'])} впритирку` },
+    { id: 'distance', metric: 'distance', targets: [120, 220, 350], text: n => `Пролети ${n} ${plural(n, ['метр', 'метра', 'метров'])}` }
+  ];
+
+  const MISSION_REWARD = 5;
+
+  function missionLabel(item) {
+    const def = MISSION_POOL.find(m => m.id === item.id);
+    if (!def) return item.id;
+    const target = item.target != null ? item.target : def.targets[0];
+    return def.text(target);
+  }
+
+  const TRAILS = [
+    { id: 'species', name: 'Окрас', price: 0 },
+    { id: 'spark', name: 'Искры', price: 15, color: '#ffd166', kind: 'spark' },
+    { id: 'ember', name: 'Угольки', price: 30, color: '#ff7a5c', kind: 'spark' },
+    { id: 'rainbow', name: 'Радуга', price: 60, kind: 'rainbow' }
+  ];
+
+  const FRAMES = [
+    { id: 'none', name: 'Без рамки', price: 0 },
+    { id: 'gold', name: 'Золото', price: 25, color: '#ffd166' },
+    { id: 'aqua', name: 'Бирюза', price: 45, color: '#2fd4c4' },
+    { id: 'ember', name: 'Закат', price: 70, color: '#ff7a5c' }
+  ];
+
+  const MEDALS = [
+    { id: 'gold', min: 50, name: 'Золото' },
+    { id: 'silver', min: 25, name: 'Серебро' },
+    { id: 'bronze', min: 10, name: 'Бронза' }
+  ];
+
+  function medalFor(score) {
+    for (const m of MEDALS) if ((score || 0) >= m.min) return m;
+    return null;
+  }
+
+  function weekKey(ts) {
+    const d = new Date(ts || Date.now());
+    const t = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate());
+    const day = (new Date(t).getUTCDay() + 6) % 7;
+    const thursday = t + (3 - day) * 86400000;
+    const yearStart = Date.UTC(new Date(thursday).getUTCFullYear(), 0, 1);
+    const week = Math.floor((thursday - yearStart) / 604800000) + 1;
+    return String(new Date(thursday).getUTCFullYear()) + '-W' + String(week).padStart(2, '0');
+  }
+
+  function weekStartMs() {
+    const d = new Date();
+    const t = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate());
+    const day = (new Date(t).getUTCDay() + 6) % 7;
+    return t - day * 86400000;
+  }
+
+  function dayDiff(a, b) {
+    const da = new Date(a + 'T00:00:00Z').getTime();
+    const db = new Date(b + 'T00:00:00Z').getTime();
+    return Math.round((db - da) / 86400000);
   }
 
   function drawParrot(ctx, x, y, rot, species, wingPhase, opts) {
@@ -664,167 +947,379 @@
     const o = opts || {};
     const scale = o.scale || 1;
     const amp = o.wingAmp != null ? o.wingAmp : 0.5;
-    // squash&stretch на взмахе: 0..1, приходит из wingKick
     const squash = clamp(o.squash || 0, 0, 1);
-    // отставание хвоста и хохолка от поворота тела
     const lag = clamp(o.lag || 0, -1.2, 1.2);
+    const baseAlpha = o.alpha != null ? o.alpha : 1;
 
     ctx.save();
-    ctx.globalAlpha = o.alpha != null ? o.alpha : 1;
+    ctx.globalAlpha = baseAlpha;
     ctx.translate(x, y);
     ctx.rotate(rot);
     ctx.scale(scale, scale);
     if (squash > 0.01) ctx.scale(1 + squash * 0.075, 1 - squash * 0.065);
 
-    // хвост
-    const tailLift = lag * 7;
-    ctx.fillStyle = S.tail;
-    ctx.beginPath();
-    ctx.moveTo(-11, 2);
-    ctx.lineTo(-31, 10 + Math.sin(wingPhase) * 2.5 + tailLift);
-    ctx.lineTo(-29, 16 + tailLift * 0.7);
-    ctx.lineTo(-9, 9);
-    ctx.closePath();
-    ctx.fill();
-    ctx.globalAlpha *= 0.82;
-    ctx.beginPath();
-    ctx.moveTo(-10, 6);
-    ctx.lineTo(-28, 16 + tailLift);
-    ctx.lineTo(-22, 19 + tailLift * 0.8);
-    ctx.lineTo(-7, 12);
-    ctx.closePath();
-    ctx.fill();
-    ctx.globalAlpha = o.alpha != null ? o.alpha : 1;
+    const tailSwing = Math.sin(wingPhase) * 0.05 + lag * 0.16;
 
-    // тело
-    const grad = ctx.createLinearGradient(-16, -13, 15, 14);
-    grad.addColorStop(0, S.bodyLight);
-    grad.addColorStop(0.7, S.body);
-    grad.addColorStop(1, S.body);
-    ctx.fillStyle = grad;
+    // ---- хвост: три пера веером, тёмная подложка даёт контур ----
+    ctx.save();
+    ctx.translate(-8, 3);
+    ctx.rotate(tailSwing);
+    ctx.fillStyle = S.tailDark;
+    for (let i = 0; i < 3; i++) {
+      const a = 2.32 + i * 0.17;
+      featherShape(ctx, 0, 0, a, 25 + i * 3, 3.6);
+      ctx.fill();
+    }
+    const tailGrad = ctx.createLinearGradient(0, 0, -24, 14);
+    tailGrad.addColorStop(0, S.tail);
+    tailGrad.addColorStop(0.62, S.tail);
+    tailGrad.addColorStop(1, S.tailDark);
+    ctx.fillStyle = tailGrad;
+    for (let i = 0; i < 3; i++) {
+      const a = 2.34 + i * 0.165;
+      featherShape(ctx, 0, 0, a, 23 + i * 3, 2.7);
+      ctx.fill();
+    }
+    ctx.globalAlpha = baseAlpha * 0.32;
+    ctx.fillStyle = S.tailLight;
+    for (let i = 0; i < 3; i++) {
+      const a = 2.34 + i * 0.165;
+      const len = 23 + i * 3;
+      const tx = Math.cos(a) * len;
+      const ty = Math.sin(a) * len;
+      ctx.beginPath();
+      ctx.ellipse(tx, ty, 2.1, 1.0, a, 0, TAU);
+      ctx.fill();
+    }
+    ctx.globalAlpha = baseAlpha;
+    ctx.restore();
+
+    // ---- тёмный силуэт-подложка: мягкий контур без «чёрной обводки» ----
+    ctx.fillStyle = S.outline;
+    ctx.beginPath();
+    ctx.ellipse(0, 0.4, 17.7, 13.7, -0.05, 0, TAU);
+    ctx.fill();
+    ctx.beginPath();
+    ctx.arc(12, -8, 10.2, 0, TAU);
+    ctx.fill();
+    ctx.beginPath();
+    ctx.moveTo(19.2, -11.6);
+    ctx.quadraticCurveTo(27.2, -12.8, 28.8, -7.6);
+    ctx.quadraticCurveTo(29.5, -3.2, 26.4, -3.4);
+    ctx.quadraticCurveTo(23.2, -3.8, 18.8, -5.0);
+    ctx.closePath();
+    ctx.fill();
+
+    // ---- тело ----
+    const bodyGrad = ctx.createLinearGradient(-13, -14, 13, 14);
+    bodyGrad.addColorStop(0, S.bodyLight);
+    bodyGrad.addColorStop(0.45, S.body);
+    bodyGrad.addColorStop(1, S.bodyDark);
+    ctx.fillStyle = bodyGrad;
     ctx.beginPath();
     ctx.ellipse(0, 0, 17, 13, -0.05, 0, TAU);
     ctx.fill();
 
-    // крыло
-    const wingAngle = Math.sin(wingPhase) * amp - 0.12;
+    // объём: живот, тень спины и пёрышки на груди
     ctx.save();
-    ctx.translate(-2, 1);
-    ctx.rotate(wingAngle);
-    ctx.fillStyle = S.wing;
     ctx.beginPath();
-    ctx.ellipse(-4, 4.5, 13.5, 6.8, -0.18, 0, TAU);
-    ctx.fill();
-    ctx.fillStyle = S.wingAccent;
-    ctx.beginPath();
-    ctx.ellipse(-10, 6.5, 8, 3, -0.18, 0, TAU);
-    ctx.fill();
+    ctx.ellipse(0, 0, 17, 13, -0.05, 0, TAU);
+    ctx.clip();
+    const bellyGrad = ctx.createRadialGradient(-5, 5, 1, -5, 5, 13);
+    bellyGrad.addColorStop(0, S.belly);
+    bellyGrad.addColorStop(0.62, S.bodyLight);
+    bellyGrad.addColorStop(1, 'rgba(0,0,0,0)');
+    ctx.globalAlpha = baseAlpha * 0.55;
+    ctx.fillStyle = bellyGrad;
+    ctx.fillRect(-18, -14, 36, 28);
+    const backGrad = ctx.createLinearGradient(4, -12, 16, 10);
+    backGrad.addColorStop(0, 'rgba(0,0,0,0)');
+    backGrad.addColorStop(1, 'rgba(0,0,0,0.22)');
+    ctx.fillStyle = backGrad;
+    ctx.fillRect(-18, -14, 36, 28);
+    ctx.globalAlpha = baseAlpha * 0.18;
+    ctx.strokeStyle = S.bodyDark;
+    ctx.lineWidth = 0.7;
+    for (let i = 0; i < 3; i++) {
+      const fx = -9 + i * 4.5;
+      const fy = 6.4 + (i % 2) * 1.4;
+      ctx.beginPath();
+      ctx.arc(fx, fy, 3.2, 0.15, Math.PI - 0.15);
+      ctx.stroke();
+    }
+    ctx.globalAlpha = baseAlpha;
     ctx.restore();
 
-    // голова
-    ctx.fillStyle = S.head;
+    // ---- голова ----
+    const headGrad = ctx.createRadialGradient(8.5, -12.5, 1, 12, -8, 12.5);
+    headGrad.addColorStop(0, S.bodyLight);
+    headGrad.addColorStop(0.6, S.body);
+    headGrad.addColorStop(1, S.bodyDark);
+    ctx.fillStyle = headGrad;
     ctx.beginPath();
     ctx.arc(12, -8, 9.6, 0, TAU);
     ctx.fill();
 
-    // щека
+    // ---- щека ----
     if (S.cheek) {
+      ctx.save();
+      ctx.globalAlpha = baseAlpha * 0.94;
       ctx.fillStyle = S.cheek;
       ctx.beginPath();
-      ctx.arc(15.5, -9.5, 5.4, 0, TAU);
+      ctx.ellipse(15.2, -10.1, 5.1, 4.3, -0.2, 0, TAU);
       ctx.fill();
+      ctx.globalAlpha = baseAlpha * 0.45;
+      ctx.strokeStyle = S.cheekEdge || S.cheek;
+      ctx.lineWidth = 0.7;
+      ctx.stroke();
+      // характерные штрихи оперения на «лице» ара и жако
+      if (species === 'ara' || species === 'grey') {
+        ctx.globalAlpha = baseAlpha * 0.22;
+        ctx.strokeStyle = S.outline;
+        ctx.lineWidth = 0.55;
+        for (let i = 0; i < 3; i++) {
+          ctx.beginPath();
+          ctx.moveTo(12.6 + i * 0.4, -12.4 + i * 2.1);
+          ctx.quadraticCurveTo(16.4 + i * 0.3, -11.8 + i * 2.0, 19.2, -10.6 + i * 1.9);
+          ctx.stroke();
+        }
+      }
+      ctx.restore();
     }
 
-    // Характерное тёмное ожерелье индийского кольчатого попугая.
+    // ---- ожерелье кольчатого попугая ----
     if (S.ring) {
+      ctx.save();
       ctx.strokeStyle = S.ring;
-      ctx.lineWidth = 1.8;
+      ctx.lineWidth = 2.3;
       ctx.beginPath();
-      ctx.arc(10.5, -5.8, 8.2, 0.18, 1.9);
+      ctx.arc(10.2, -5.4, 8.4, 0.12, 1.95);
       ctx.stroke();
       ctx.strokeStyle = S.ringAccent;
-      ctx.lineWidth = 1.15;
+      ctx.lineWidth = 1.1;
       ctx.beginPath();
-      ctx.arc(10.5, -5.8, 8.2, 0.18, 1.35);
+      ctx.arc(10.2, -5.4, 8.4, 0.16, 1.45);
       ctx.stroke();
+      ctx.restore();
     }
 
-    // хохолок
+    // ---- хохолок какаду ----
     if (S.crest) {
-      ctx.fillStyle = S.crest;
-      for (let i = 0; i < 3; i++) {
-        const a = -1.9 + i * 0.42;
+      for (let i = 0; i < 5; i++) {
+        const a = -2.06 + i * 0.3;
+        const len = 11.5 + i * 1.6;
         ctx.save();
-        ctx.translate(9.5, -16.5);
-        ctx.rotate(a + Math.sin(wingPhase) * 0.06 + lag * 0.22);
-        ctx.beginPath();
-        ctx.moveTo(0, 0);
-        ctx.quadraticCurveTo(3.5, -7 - i, 8, -2.4);
-        ctx.quadraticCurveTo(4, -1, 0, 2.4);
-        ctx.closePath();
+        ctx.translate(9.2, -16.2);
+        ctx.rotate(a + Math.sin(wingPhase) * 0.05 + lag * 0.2);
+        const crestGrad = ctx.createLinearGradient(0, 0, len, 0);
+        crestGrad.addColorStop(0, S.crestDark || S.crest);
+        crestGrad.addColorStop(1, S.crest);
+        ctx.fillStyle = crestGrad;
+        featherShape(ctx, 0, 0, 0, len, 2.9);
         ctx.fill();
+        ctx.globalAlpha = baseAlpha * 0.25;
+        ctx.strokeStyle = S.outline;
+        ctx.lineWidth = 0.6;
+        ctx.stroke();
+        ctx.globalAlpha = baseAlpha;
         ctx.restore();
       }
     }
 
-    // клюв
-    ctx.fillStyle = S.beak;
+    // ---- крыло: кроющие перья, маховые и акцентная полоса ----
+    const wingAngle = Math.sin(wingPhase) * amp - 0.12;
+    ctx.save();
+    ctx.translate(-2, 1);
+    ctx.rotate(wingAngle);
+
+    ctx.globalAlpha = baseAlpha * 0.9;
+    ctx.fillStyle = S.outline;
     ctx.beginPath();
-    ctx.moveTo(19.5, -11);
-    ctx.quadraticCurveTo(30, -12.5, 28, -4.6);
-    ctx.quadraticCurveTo(23.5, -3.4, 19, -5.4);
-    ctx.closePath();
+    ctx.ellipse(-3, 5.2, 14.2, 7.6, -0.16, 0, TAU);
     ctx.fill();
-    ctx.fillStyle = S.beakLower || S.beak;
+    ctx.globalAlpha = baseAlpha;
+
+    const wingGrad = ctx.createLinearGradient(-14, -3, 4, 10);
+    wingGrad.addColorStop(0, S.wingLight);
+    wingGrad.addColorStop(0.55, S.wing);
+    wingGrad.addColorStop(1, S.wingDark);
+    ctx.fillStyle = wingGrad;
     ctx.beginPath();
-    ctx.moveTo(19.5, -6);
-    ctx.quadraticCurveTo(25.5, -2, 21.5, 1.6);
-    ctx.lineTo(18, -2);
+    ctx.moveTo(7, 0.6);
+    ctx.quadraticCurveTo(0, -4.6, -13, 1.2);
+    ctx.quadraticCurveTo(-16.4, 5.6, -9, 9.2);
+    ctx.quadraticCurveTo(-1, 8.9, 7, 4.2);
     ctx.closePath();
     ctx.fill();
 
-    // Рим-лайт: светлая кромка сверху-слева отделяет птицу от фона
-    // и делает силуэт читаемым даже на светлом небе.
-    ctx.save();
-    ctx.lineWidth = 2.4;
-    ctx.strokeStyle = 'rgba(255,255,255,0.2)';
+    for (let i = 0; i < 3; i++) {
+      const flutter = Math.sin(wingPhase + i * 0.7) * 0.03;
+      const a = 2.62 + i * 0.12 + flutter;
+      const len = 12 + i * 2.2;
+      ctx.fillStyle = i % 2 ? S.wingDark : S.wing;
+      featherShape(ctx, -8, 7.6, a, len, 2.9);
+      ctx.fill();
+      ctx.globalAlpha = baseAlpha * 0.45;
+      ctx.strokeStyle = S.wingLight;
+      ctx.lineWidth = 0.7;
+      ctx.stroke();
+      ctx.globalAlpha = baseAlpha;
+    }
+
+    ctx.strokeStyle = S.wingAccent;
+    ctx.lineWidth = 3.1;
+    ctx.lineCap = 'round';
     ctx.beginPath();
-    ctx.ellipse(0, 0, 16.5, 12.6, -0.05, Math.PI * 1.02, Math.PI * 1.92);
+    ctx.moveTo(-11.5, 1.8);
+    ctx.quadraticCurveTo(-4, 2.2, 1.5, 4.2);
     ctx.stroke();
+    ctx.strokeStyle = S.wingAccentDark || S.wingAccent;
     ctx.lineWidth = 0.9;
-    ctx.strokeStyle = 'rgba(255,255,255,0.52)';
     ctx.beginPath();
-    ctx.ellipse(0, 0, 15.2, 11.3, -0.05, Math.PI * 1.06, Math.PI * 1.88);
+    ctx.moveTo(-11.5, 3.3);
+    ctx.quadraticCurveTo(-4, 3.7, 1.8, 5.6);
     ctx.stroke();
-    ctx.lineWidth = 1.7;
-    ctx.strokeStyle = 'rgba(255,255,255,0.3)';
-    ctx.beginPath();
-    ctx.arc(12, -8, 9.2, Math.PI * 1.02, Math.PI * 1.95);
-    ctx.stroke();
+
+    ctx.globalAlpha = baseAlpha * 0.35;
+    ctx.strokeStyle = S.wingDark;
     ctx.lineWidth = 0.8;
-    ctx.strokeStyle = 'rgba(255,255,255,0.55)';
+    for (let i = 0; i < 2; i++) {
+      ctx.beginPath();
+      ctx.moveTo(-12 + i * 3, 4.5 + i * 1.2);
+      ctx.quadraticCurveTo(-7 + i * 3, 6.8 + i * 1.2, -3 + i * 3, 7.4 + i * 1.2);
+      ctx.stroke();
+    }
+    ctx.globalAlpha = baseAlpha * 0.4;
+    ctx.fillStyle = S.wingLight;
     ctx.beginPath();
-    ctx.arc(12, -8, 8.4, Math.PI * 1.08, Math.PI * 1.9);
+    ctx.ellipse(-4, 1.4, 6.2, 2.2, -0.25, 0, TAU);
+    ctx.fill();
+    ctx.globalAlpha = baseAlpha;
+    ctx.restore();
+
+    // ---- клюв ----
+    const beakGrad = ctx.createLinearGradient(20, -12.5, 27, 1);
+    beakGrad.addColorStop(0, S.beakLight);
+    beakGrad.addColorStop(0.5, S.beak);
+    beakGrad.addColorStop(1, S.beakDark);
+    ctx.fillStyle = beakGrad;
+    ctx.beginPath();
+    ctx.moveTo(19.5, -11.1);
+    ctx.quadraticCurveTo(26.6, -12.4, 28.1, -7.6);
+    ctx.quadraticCurveTo(28.9, -3.7, 26.6, -3.9);
+    ctx.quadraticCurveTo(23.2, -4.1, 19.6, -5.0);
+    ctx.quadraticCurveTo(18.7, -8.1, 19.5, -11.1);
+    ctx.closePath();
+    ctx.fill();
+    ctx.globalAlpha = baseAlpha * 0.55;
+    ctx.strokeStyle = S.outline;
+    ctx.lineWidth = 0.9;
+    ctx.stroke();
+    ctx.globalAlpha = baseAlpha;
+
+    // восковица и ноздря
+    ctx.globalAlpha = baseAlpha * 0.92;
+    ctx.fillStyle = S.cere;
+    ctx.beginPath();
+    ctx.ellipse(20.2, -9.7, 1.7, 1.2, -0.35, 0, TAU);
+    ctx.fill();
+    ctx.fillStyle = 'rgba(0,0,0,0.55)';
+    ctx.beginPath();
+    ctx.arc(20.3, -9.8, 0.35, 0, TAU);
+    ctx.fill();
+    ctx.globalAlpha = baseAlpha;
+
+    // нижний клюв
+    ctx.fillStyle = S.beakLower || S.beak;
+    ctx.beginPath();
+    ctx.moveTo(19.7, -4.3);
+    ctx.quadraticCurveTo(23.4, -3.4, 23.1, 0.1);
+    ctx.quadraticCurveTo(22.1, 1.5, 20.7, 0.8);
+    ctx.quadraticCurveTo(19.2, -0.4, 19.3, -2.7);
+    ctx.closePath();
+    ctx.fill();
+    ctx.globalAlpha = baseAlpha * 0.55;
+    ctx.strokeStyle = S.outline;
+    ctx.lineWidth = 0.7;
+    ctx.stroke();
+    // линия смыкания клюва
+    ctx.strokeStyle = S.outline;
+    ctx.globalAlpha = baseAlpha * 0.45;
+    ctx.lineWidth = 0.6;
+    ctx.beginPath();
+    ctx.moveTo(19.9, -4.3);
+    ctx.quadraticCurveTo(23.2, -4.2, 26.8, -4.0);
+    ctx.stroke();
+    ctx.globalAlpha = baseAlpha;
+
+    // блик на клюве
+    ctx.globalAlpha = baseAlpha * 0.6;
+    ctx.strokeStyle = '#fffdf5';
+    ctx.lineWidth = 1.0;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(21.2, -9.9);
+    ctx.quadraticCurveTo(24.6, -10.5, 26.6, -8.1);
+    ctx.stroke();
+    ctx.globalAlpha = baseAlpha;
+
+    // ---- глаз ----
+    ctx.save();
+    ctx.fillStyle = S.eyeRing || '#f7ecda';
+    ctx.beginPath();
+    ctx.arc(15.4, -11.6, 3.3, 0, TAU);
+    ctx.fill();
+    ctx.globalAlpha = baseAlpha * 0.25;
+    ctx.strokeStyle = S.outline;
+    ctx.lineWidth = 0.7;
+    ctx.stroke();
+    ctx.globalAlpha = baseAlpha;
+    ctx.fillStyle = S.iris || '#e8b64d';
+    ctx.beginPath();
+    ctx.arc(15.6, -11.6, 2.05, 0, TAU);
+    ctx.fill();
+    ctx.fillStyle = '#14181c';
+    ctx.beginPath();
+    ctx.arc(15.9, -11.6, 1.05, 0, TAU);
+    ctx.fill();
+    ctx.fillStyle = 'rgba(255,255,255,0.95)';
+    ctx.beginPath();
+    ctx.arc(16.3, -12.15, 0.6, 0, TAU);
+    ctx.fill();
+    ctx.globalAlpha = baseAlpha * 0.7;
+    ctx.beginPath();
+    ctx.arc(15.1, -10.9, 0.28, 0, TAU);
+    ctx.fill();
+    ctx.globalAlpha = baseAlpha;
+    ctx.strokeStyle = S.outline;
+    ctx.globalAlpha = baseAlpha * 0.4;
+    ctx.lineWidth = 0.8;
+    ctx.beginPath();
+    ctx.arc(15.4, -11.6, 3.1, Math.PI * 1.05, Math.PI * 1.9);
     ctx.stroke();
     ctx.restore();
 
-    // глаз
-    ctx.fillStyle = '#ffffff';
+    // ---- рим-лайт ----
+    ctx.save();
+    ctx.globalAlpha = baseAlpha * 0.55;
+    ctx.strokeStyle = 'rgba(255,255,255,0.55)';
+    ctx.lineWidth = 0.9;
     ctx.beginPath();
-    ctx.arc(15.8, -11.4, 2.7, 0, TAU);
-    ctx.fill();
-    ctx.fillStyle = '#11161a';
+    ctx.ellipse(0, 0, 16.2, 12.1, -0.05, Math.PI * 1.12, Math.PI * 1.82);
+    ctx.stroke();
     ctx.beginPath();
-    ctx.arc(16.5, -11.4, 1.4, 0, TAU);
-    ctx.fill();
-    ctx.fillStyle = 'rgba(255,255,255,.92)';
+    ctx.arc(12, -8, 9.0, Math.PI * 1.12, Math.PI * 1.86);
+    ctx.stroke();
+    ctx.globalAlpha = baseAlpha * 0.28;
+    ctx.strokeStyle = 'rgba(255,240,210,0.9)';
+    ctx.lineWidth = 1.8;
     ctx.beginPath();
-    ctx.arc(17, -12, 0.55, 0, TAU);
-    ctx.fill();
+    ctx.ellipse(0, 0, 16.6, 12.5, -0.05, Math.PI * 1.16, Math.PI * 1.76);
+    ctx.stroke();
+    ctx.restore();
 
     ctx.restore();
   }
-
   /* ========================= частицы ============================== */
 
   class Particle {
@@ -926,7 +1421,7 @@
       }
     }
 
-    trail(x, y, color) {
+    trail(x, y, color, kind) {
       this.spawn({
         x: x + rand(-4, 4),
         y: y + rand(-6, 6),
@@ -935,7 +1430,7 @@
         life: rand(0.26, 0.5),
         size: rand(1.2, 2.3),
         color,
-        kind: 'spark',
+        kind: kind || 'spark',
         gravity: 8
       });
     }
@@ -1005,25 +1500,31 @@
     static create(seed, index) {
       const rnd = pipeRandom(seed, index);
       const p = new Pipe(index);
-      const minCenter = 108;
-      const maxCenter = GROUND_Y - 108;
+      // Чем быстрее темп, тем меньше разброс высот: длинные перелёты
+      // между крайними проёмами остаются выполнимыми.
+      const tighten = Math.min(60, Math.floor(Math.max(0, index) / 10) * 6);
+      const minCenter = 108 + tighten;
+      const maxCenter = GROUND_Y - 108 - tighten;
       p.gapY = minCenter + rnd() * (maxCenter - minCenter);
       p.sway = rnd() * TAU;
+      // С ростом скорости проём чуть расширяется: разгон чувствуется,
+      // но перелёты между далёкими по высоте трубами остаются выполнимыми.
+      p.gap = GAP + Math.min(20, Math.floor(Math.max(0, index) / 10) * 2.5);
 
       const roll = rnd();
       if (roll < 0.15) p.fruit = 1; // банан +1
       else if (roll < 0.23) p.fruit = 2; // манго +3
       else if (roll < 0.265) p.fruit = 3; // звезда
 
-      p.fy = clamp(p.gapY + (rnd() - 0.5) * 52, p.gapY - GAP / 2 + 26, p.gapY + GAP / 2 - 26);
+      p.fy = clamp(p.gapY + (rnd() - 0.5) * 52, p.gapY - p.gap / 2 + 26, p.gapY + p.gap / 2 - 26);
 
       // Золотое кольцо появляется через каждые четыре трубы.
       // Его высота детерминирована seed'ом: ежедневный и сетевой режимы честные.
       p.ring = index % 4 === 2;
       p.ringY = clamp(
-        p.gapY + (rnd() - 0.5) * Math.min(76, GAP * 0.34),
-        p.gapY - GAP / 2 + 30,
-        p.gapY + GAP / 2 - 30
+        p.gapY + (rnd() - 0.5) * Math.min(76, p.gap * 0.34),
+        p.gapY - p.gap / 2 + 30,
+        p.gapY + p.gap / 2 - 30
       );
       return p;
     }
@@ -1119,6 +1620,9 @@
       this.wingKick = 0;
       this.collected = new Set();
       this.ringStreak = 0;
+      this.fruits = 0;
+      this.rings = 0;
+      this.nearMisses = 0;
       this.deadAt = 0;
     }
 
@@ -1163,7 +1667,10 @@
         a: this.alive ? 1 : 0,
         inv: this.invUntil,
         col: Array.from(this.collected),
-        rs: this.ringStreak
+        rs: this.ringStreak,
+        fr: this.fruits,
+        rg: this.rings,
+        nm: this.nearMisses
       };
     }
 
@@ -1177,6 +1684,9 @@
       this.invUntil = rec.inv;
       this.collected = new Set(rec.col);
       this.ringStreak = rec.rs || 0;
+      this.fruits = rec.fr || 0;
+      this.rings = rec.rg || 0;
+      this.nearMisses = rec.nm || 0;
     }
   }
 
@@ -2412,6 +2922,25 @@
         .sort((a, b) => b.daily.s - a.daily.s)
         .slice(0, n);
     }
+
+    topWeekly(n = 10) {
+      const start = weekStartMs();
+      return this.allScores()
+        .filter(e => e.score > 0 && e.at >= start)
+        .sort((a, b) => b.score - a.score || b.wins - a.wins)
+        .slice(0, n);
+    }
+
+    percentile(score) {
+      const list = this.allScores().filter(e => e.score > 0);
+      if (!list.length) return null;
+      const better = list.filter(e => e.score > (score || 0)).length;
+      return {
+        total: list.length,
+        rank: better + 1,
+        pct: Math.round(100 * (1 - better / list.length))
+      };
+    }
   }
 
   /* ======================== глобальное лобби =====================
@@ -2589,6 +3118,10 @@
         scoreMe: $('#hud-score-me'),
         scoreOpp: $('#hud-score-opp'),
         combo: $('#hud-combo'),
+        hudGoal: $('#hud-goal'),
+        hudGoalLabel: $('#hud-goal-label'),
+        hudGoalValue: $('#hud-goal-value'),
+        hudGoalFill: $('#hud-goal-fill'),
         oppName: $('#hud-opp-name'),
         roundLabel: $('#hud-round-label'),
         series: $('#hud-series'),
@@ -2615,6 +3148,11 @@
         roundScoreMe: $('#round-score-me'),
         roundScoreOpp: $('#round-score-opp'),
         roundOppLabel: $('#round-opp-label'),
+        roundMedal: $('#round-medal'),
+        roundGoal: $('#round-goal'),
+        roundGoalLabel: $('#round-goal-label'),
+        roundGoalValue: $('#round-goal-value'),
+        roundGoalFill: $('#round-goal-fill'),
         seriesTrack: $('#series-track'),
         rematchStatus: $('#rematch-status'),
         btnRematch: $('#btn-rematch'),
@@ -2633,6 +3171,13 @@
         setTheme: $('#set-theme'),
         setSound: $('#set-sound'),
         setSpecies: $('#set-species'),
+        setTrail: $('#set-trail'),
+        setFrame: $('#set-frame'),
+        setHaptics: $('#set-haptics'),
+        featherBalance: $('#feather-balance'),
+        streakBadge: $('#streak-badge'),
+        featherBadge: $('#feather-badge'),
+        missionList: $('#mission-list'),
         setName: $('#set-name')
       };
 
@@ -2710,6 +3255,74 @@
         } else {
           this.el.combo.hidden = true;
         }
+      }
+
+      if (this.el.hudGoal) {
+        const cur = g.mode === 'daily'
+          ? g.lb.soloBest
+          : Math.max(g.lb.soloBest, me.score);
+        const next = g.mode === 'online' ? null : nextSkin(cur);
+        if (next) {
+          const pct = clamp((cur - next.prev) / Math.max(1, next.need - next.prev), 0, 1);
+          this.el.hudGoal.hidden = false;
+          this.el.hudGoalLabel.textContent = 'до «' + next.name + '»';
+          this.el.hudGoalValue.textContent = (next.need - cur) + ' очк.';
+          if (this.el.hudGoalFill) this.el.hudGoalFill.style.width = (pct * 100).toFixed(1) + '%';
+        } else {
+          this.el.hudGoal.hidden = true;
+        }
+      }
+    }
+
+    missionRow(item) {
+      const def = MISSION_POOL.find(m => m.id === item.id);
+      const label = def ? def.text(item.target) : item.id;
+      const done = !!item.done;
+      const row = document.createElement('div');
+      row.className = 'mission-row' + (done ? ' is-done' : '');
+      const head = document.createElement('div');
+      head.className = 'mission-head';
+      const name = document.createElement('span');
+      name.textContent = label;
+      const val = document.createElement('span');
+      val.className = 'mission-val';
+      val.textContent = done ? 'готово' : Math.min(item.progress, item.target) + '/' + item.target;
+      head.appendChild(name);
+      head.appendChild(val);
+      const bar = document.createElement('div');
+      bar.className = 'goal-bar small';
+      const fill = document.createElement('i');
+      fill.style.width = (Math.min(1, item.progress / Math.max(1, item.target)) * 100).toFixed(1) + '%';
+      bar.appendChild(fill);
+      row.appendChild(head);
+      row.appendChild(bar);
+      return row;
+    }
+
+    renderDailyCard() {
+      const g = this.game;
+      if (this.el.streakBadge) {
+        const s = g.lb.effectiveStreak();
+        this.el.streakBadge.textContent = 'серия ' + s + ' ' + plural(s, ['день', 'дня', 'дней']);
+        this.el.streakBadge.classList.toggle('hot', s >= 3);
+      }
+      if (this.el.featherBadge) {
+        const f = g.lb.data.feathers || 0;
+        this.el.featherBadge.textContent = f + ' ' + plural(f, ['перо', 'пера', 'перьев']);
+      }
+      if (this.el.featherBalance) {
+        const f = g.lb.data.feathers || 0;
+        this.el.featherBalance.textContent = f + ' ' + plural(f, ['перо', 'пера', 'перьев']);
+      }
+      if (!this.el.missionList) return;
+      const md = g.lb.dailyMissions(todayUTC());
+      this.el.missionList.textContent = '';
+      for (const item of md.list) this.el.missionList.appendChild(this.missionRow(item));
+      if (md.bonus) {
+        const done = document.createElement('div');
+        done.className = 'mission-done';
+        done.textContent = 'Все задания дня выполнены · +10 перьев';
+        this.el.missionList.appendChild(done);
       }
     }
 
@@ -2854,6 +3467,26 @@
       this.el.roundTitle.textContent = cfg.title || '';
       this.el.roundTitle.className = cfg.tone || '';
       this.el.roundSub.textContent = cfg.sub || '';
+      if (this.el.roundMedal) {
+        if (cfg.medal) {
+          this.el.roundMedal.hidden = false;
+          this.el.roundMedal.textContent = cfg.medal.name;
+          this.el.roundMedal.className = 'round-medal ' + cfg.medal.id;
+        } else {
+          this.el.roundMedal.hidden = true;
+        }
+      }
+      if (this.el.roundGoal) {
+        if (cfg.goal) {
+          this.el.roundGoal.hidden = false;
+          this.el.roundGoalLabel.textContent = cfg.goal.label;
+          this.el.roundGoalValue.textContent = cfg.goal.value;
+          if (this.el.roundGoalFill) this.el.roundGoalFill.style.width = (clamp(cfg.goal.pct, 0, 1) * 100).toFixed(1) + '%';
+        } else {
+          this.el.roundGoal.hidden = true;
+        }
+      }
+      this.applyFrame();
       this.el.roundScoreMe.textContent = cfg.me != null ? cfg.me : 0;
       this.el.roundScoreOpp.textContent = cfg.opp != null ? cfg.opp : 0;
       this.el.roundOppLabel.textContent = cfg.oppLabel || 'Соперник';
@@ -2872,6 +3505,18 @@
         }
       }
       this.show('round');
+    }
+
+    applyFrame() {
+      const panel = document.querySelector('[data-screen="round"] .panel');
+      if (!panel) return;
+      const id = this.game.settings.frame || 'none';
+      const item = FRAMES.find(f => f.id === id);
+      panel.classList.toggle('has-frame', id !== 'none');
+      panel.style.borderColor = item && item.color ? item.color : '';
+      panel.style.boxShadow = item && item.color
+        ? '0 0 0 1px ' + item.color + '55, 0 24px 60px rgba(0,0,0,0.35)'
+        : '';
     }
 
     setRematchStatus(text, cls) {
@@ -3035,6 +3680,42 @@
           content.appendChild(ul);
         }
 
+        const weekly = cloud.topWeekly(10);
+        const wh = document.createElement('div');
+        wh.className = 'global-section';
+        wh.textContent = 'Неделя · активные за 7 дней';
+        content.appendChild(wh);
+        if (!weekly.length) {
+          content.appendChild(this.emptyBlock('На этой неделе ещё нет активных игроков.'));
+        } else {
+          const ul = document.createElement('ul');
+          ul.className = 'lb-list';
+          weekly.forEach((e, i) => {
+            const row = this.lbRow(
+              i + 1,
+              (e.label || e.name) + (e.id === cloud.pid ? ' (ты)' : ''),
+              formatDate(e.at),
+              e.score + ' очков',
+              e.id + ':week'
+            );
+            if (e.id === cloud.pid) row.classList.add('is-me');
+            ul.appendChild(row);
+          });
+          content.appendChild(ul);
+        }
+
+        const pct = cloud.percentile(lb.soloBest);
+        const myWeek = lb.data.week && lb.data.week.key === weekKey(Date.now()) ? lb.data.week.best : 0;
+        if (pct || myWeek) {
+          const p = document.createElement('p');
+          p.className = 'week-note';
+          const parts = [];
+          if (myWeek) parts.push('Твоя неделя: ' + myWeek + ' очков');
+          if (pct) parts.push('рекорд выше, чем у ' + pct.pct + '% игроков (из ' + pct.total + ')');
+          p.textContent = parts.join(' · ');
+          content.appendChild(p);
+        }
+
         const note = document.createElement('p');
         note.className = 'fineprint';
         note.textContent = 'Публичный канал без античита: запись может отправить любой игрок.';
@@ -3160,7 +3841,38 @@
         b.dataset.need = locked ? need + ' очк.' : '';
         b.title = locked ? `Откроется на ${need} очках` : (SPECIES_NAMES[sp] || sp);
       });
+      $$('#set-haptics button').forEach(b => {
+        b.classList.toggle('is-active', (b.dataset.hapticsValue === 'on') !== (s.haptics === false));
+      });
+      this.renderCosmetic('trail', TRAILS, this.el.setTrail, s.trail);
+      this.renderCosmetic('frame', FRAMES, this.el.setFrame, s.frame);
       this.el.setName.value = s.name || '';
+      this.renderDailyCard();
+    }
+
+    renderCosmetic(kind, list, container, selected) {
+      if (!container) return;
+      container.textContent = '';
+      for (const item of list) {
+        const owned = this.game.lb.ownsCosmetic(kind, item.id);
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.dataset.cosmetic = item.id;
+        b.className = 'cosmetic-btn' + (selected === item.id ? ' is-active' : '') + (owned ? '' : ' is-locked');
+        const sw = document.createElement('i');
+        sw.className = 'swatch ' + kind + '-' + item.id;
+        b.appendChild(sw);
+        const nm = document.createElement('span');
+        nm.textContent = item.name;
+        b.appendChild(nm);
+        if (!owned) {
+          const price = document.createElement('small');
+          price.className = 'cosmetic-price';
+          price.textContent = item.price + ' перьев';
+          b.appendChild(price);
+        }
+        container.appendChild(b);
+      }
     }
   }
 
@@ -3264,6 +3976,9 @@
       this.trailAcc = 0;
       this.birdSmoothRot = 0;
       this.biomeIndex = -1;
+      this.recordDistance = 0;
+      this.recordBeaten = false;
+      this.weekStart = weekStartMs();
       this.ambient = { leaves: [], fireflies: [], flock: [] };
       this.ambientReady = false;
       this.hazeKey = '';
@@ -3310,6 +4025,7 @@
       this.applyTheme();
       this.ui.syncSettings();
       this.ui.show('menu');
+      this.ui.renderDailyCard();
       this.bindUI();
       this.setupInstall();
       this.updateDailyLabel();
@@ -3346,6 +4062,7 @@
       on('#btn-solo', 'click', () => this.startSolo(false));
       on('#btn-daily', 'click', () => this.startSolo(true));
       on('#btn-online', 'click', () => this.openLobby());
+      on('#btn-quick', 'click', () => this.quickMatch());
       on('#btn-leaderboard', 'click', () => this.openLeaderboard());
       on('#btn-settings', 'click', () => this.openSettings());
       on('#btn-help', 'click', () => {
@@ -3436,6 +4153,11 @@
       on('#btn-lb-cancel', 'click', () => this.ui.showClearConfirm(false));
       on('#btn-lb-confirm', 'click', () => {
         this.lb.clear();
+        this.settings.trail = 'species';
+        this.settings.frame = 'none';
+        this.saveSettings();
+        this.ui.syncSettings();
+        this.ui.applyFrame();
         // Обнуляем и публичную запись, чтобы она исчезла из общего топа.
         this.cloud.publishScore(true);
         this.updateDailyLabel();
@@ -3477,6 +4199,41 @@
           this.audio.tone(700, 0.08, 'triangle', 0.07);
         });
       });
+      $$('#set-haptics button').forEach(btn => {
+        btn.addEventListener('click', () => {
+          this.settings.haptics = btn.dataset.hapticsValue === 'on';
+          this.saveSettings();
+          this.ui.syncSettings();
+          this.haptic(10);
+        });
+      });
+      for (const pair of [['#set-trail', 'trail'], ['#set-frame', 'frame']]) {
+        const box = $(pair[0]);
+        const kind = pair[1];
+        if (!box) continue;
+        box.addEventListener('click', e => {
+          const btn = e.target.closest('[data-cosmetic]');
+          if (!btn) return;
+          const id = btn.dataset.cosmetic;
+          const list = kind === 'trail' ? TRAILS : FRAMES;
+          const item = list.find(x => x.id === id);
+          if (!item) return;
+          if (!this.lb.ownsCosmetic(kind, id)) {
+            if (!this.lb.buyCosmetic(kind, id)) {
+              this.ui.toast('Не хватает перьев: нужно ' + item.price, 2400);
+              return;
+            }
+            this.ui.toast('Куплено: ' + item.name, 1800);
+            this.audio.bonus(1);
+          }
+          if (kind === 'trail') this.settings.trail = id;
+          else this.settings.frame = id;
+          this.ui.syncSettings();
+          this.ui.applyFrame();
+          this.saveSettings();
+          this.audio.tone(760, 0.07, 'triangle', 0.07);
+        });
+      }
       const nameInput = $('#set-name');
       if (nameInput) {
         nameInput.addEventListener('input', () => {
@@ -3571,6 +4328,18 @@
     onKey(e) {
       if (e.repeat) return;
       const key = e.code;
+      if (key === 'Space' || key === 'Enter' || key === 'NumpadEnter') {
+        if (this.state === STATE.MATCH) {
+          e.preventDefault();
+          this.newMatch();
+          return;
+        }
+        if (this.state === STATE.ROUND) {
+          e.preventDefault();
+          this.rematch();
+          return;
+        }
+      }
       if (key === 'Space' || key === 'ArrowUp' || key === 'KeyW') {
         if (this.state === STATE.PLAY) {
           e.preventDefault();
@@ -3935,6 +4704,25 @@
       this.ui.renderRooms(this.cloud.roomList(), this.roomsState());
     }
 
+    quickMatch() {
+      this.openLobby();
+      if (!this.net.available) return;
+      const rooms = this.cloud.roomList().filter(r => r.code && r.code !== this.net.roomCode);
+      if (rooms.length) {
+        const room = rooms[0];
+        const input = $('#room-code');
+        if (input) input.value = room.code;
+        this.ui.toast('Подключаюсь к комнате ' + room.code, 2200);
+        this.doJoin(room.code);
+      } else {
+        const code = NetworkManager.randomCode(6);
+        const input = $('#room-code');
+        if (input) input.value = code;
+        this.ui.toast('Свободных комнат нет — создаю свою', 2400);
+        this.doJoin(code);
+      }
+    }
+
     openLeaderboard() {
       this.audio.ensure();
       this.ui.show('leaderboard');
@@ -3968,6 +4756,7 @@
       this.ui.hideBanner();
       this.ui.show('menu');
       this.updateDailyLabel();
+      this.ui.renderDailyCard();
       this.particles.reset();
       this.me.reset(0);
       this.pipeField = new PipeField(hashString('menu-' + (Math.random() * 1e9)));
@@ -3981,6 +4770,8 @@
       this.trailAcc = 0;
       this.birdSmoothRot = 0;
       this.biomeIndex = -1;
+      this.recordDistance = 0;
+      this.recordBeaten = false;
       this.dayFactor = 0;
       this.targetNight = 0;
     }
@@ -4137,6 +4928,8 @@
       this.trailAcc = 0;
       this.birdSmoothRot = 0;
       this.biomeIndex = -1;
+      this.recordDistance = 0;
+      this.recordBeaten = false;
 
       let startLocal = hostSide ? payload.startAt : this.net.toLocal(payload.startAt);
       if (!hostSide && !this.net.clockReady()) startLocal = now() + 3000;
@@ -4187,9 +4980,14 @@
       this.trailAcc = 0;
       this.birdSmoothRot = 0;
       this.biomeIndex = -1;
+      this.recordDistance = isDaily
+        ? (this.lb.data.dailyDistance[this.dailyDate] || 0)
+        : (this.lb.data.bestDistance || 0);
+      this.recordBeaten = false;
+      this.weekStart = weekStartMs();
 
       this.state = STATE.COUNTDOWN;
-      this.roundStartMs = now() + 1600;
+      this.roundStartMs = now() + 650;
       this.ui.show(null);
       this.ui.showHud(true);
       this.ui.setCountdown(2, isDaily ? 'вызов дня' : 'тренировка');
@@ -4224,6 +5022,29 @@
       }
     }
 
+    trailStyle() {
+      const id = this.settings.trail || 'species';
+      if (id === 'rainbow') {
+        return { color: 'hsl(' + ((this.time * 70) % 360).toFixed(0) + ',92%,66%)', kind: 'spark' };
+      }
+      if (id !== 'species') {
+        const item = TRAILS.find(t => t.id === id);
+        if (item) return { color: item.color || '#ffd166', kind: item.kind || 'spark' };
+      }
+      const sk = SPECIES[this.me.species] || SPECIES.ara;
+      return { color: sk.wingAccent, kind: 'spark' };
+    }
+
+    haptic(ms) {
+      if (this.settings.haptics === false) return;
+      if (!navigator.vibrate) return;
+      try {
+        navigator.vibrate(ms);
+      } catch (err) {
+        /* вибрация не критична */
+      }
+    }
+
     die(cause) {
       if (!this.me.alive) return;
       this.me.alive = false;
@@ -4234,6 +5055,7 @@
       if (this.rollingBack) return;
 
       this.audio.crash();
+      this.haptic(30);
       this.shake = 1;
       this.flash = 0.7;
       this.hitStop = 0.07;
@@ -4243,8 +5065,9 @@
       this.particles.crash(BIRD_X, this.me.y, s.body);
 
       if (this.mode === 'solo' || this.mode === 'daily') {
-        // Даём кадру «выдохнуть»: заморозка, падение и только потом итог.
-        this.finishAt = now() + 640;
+        // Даём кадру «выдохнуть», но не задерживаем цикл: результат
+        // можно закрыть клавишей и сразу начать новый забег.
+        this.finishAt = now() + 420;
         return;
       }
       if (!this.peerDeath) this.ui.showBanner('Соперник ещё летит…', 1600);
@@ -4263,21 +5086,47 @@
       const isDaily = this.mode === 'daily';
       const date = this.dailyDate || todayUTC();
       const prevSoloBest = this.lb.soloBest;
+      const runScore = this.me.score;
+      const runDistance = Math.round(this.me.distance);
+      const stats = {
+        pipes: this.me.pipes,
+        score: runScore,
+        fruits: this.me.fruits,
+        rings: this.me.rings,
+        near: this.me.nearMisses,
+        distance: Math.round(this.me.distance / 10)
+      };
       let bestBefore;
       let best;
       let record;
 
       if (isDaily) {
         bestBefore = this.lb.dailyBest(date);
-        record = this.me.score > bestBefore && this.me.score > 0;
-        this.lb.addDaily(date, this.me.score);
+        record = runScore > bestBefore && runScore > 0;
+        this.lb.addDaily(date, runScore);
         best = this.lb.dailyBest(date);
+        const cur = this.lb.data.dailyDistance[date] || 0;
+        if (runDistance > cur) this.lb.data.dailyDistance[date] = runDistance;
+        const keys = Object.keys(this.lb.data.dailyDistance).sort();
+        while (keys.length > 14) delete this.lb.data.dailyDistance[keys.shift()];
+        this.lb.save();
+        this.lb.touchDaily(date);
       } else {
         bestBefore = this.lb.soloBest;
-        record = this.me.score > bestBefore && this.me.score > 0;
-        this.lb.addSolo(this.me.score, this.me.species);
+        record = runScore > bestBefore && runScore > 0;
+        this.lb.addSolo(runScore, this.me.species);
         best = this.lb.soloBest;
+        if (runDistance > (this.lb.data.bestDistance || 0)) {
+          this.lb.data.bestDistance = runDistance;
+          this.lb.save();
+        }
       }
+      this.lb.bumpWeek(runScore);
+
+      // Перья: награда за забег, кольца и пролёты впритирку.
+      const earned = Math.floor(runScore / 2) + this.me.rings * 2 + this.me.nearMisses;
+      this.lb.addFeathers(earned);
+      const missionRes = this.lb.addMissionProgress(stats, date);
 
       this.cloud.publishScore();
       if (this.net.peer) {
@@ -4294,8 +5143,36 @@
         return need > prevSoloBest && need <= soloNow;
       });
       this.ui.syncSettings();
-      if (newly.length) {
-        this.ui.toast('Открыт скин: ' + newly.map(sp => SPECIES_NAMES[sp]).join(', '), 3800);
+
+      const messages = [];
+      if (newly.length) messages.push('Открыт скин: ' + newly.map(sp => SPECIES_NAMES[sp]).join(', '));
+      if (missionRes.completed.length) {
+        messages.push('Задание дня: ' + missionLabel(missionRes.completed[0]) + ' +' + (MISSION_REWARD * missionRes.completed.length));
+      }
+      if (missionRes.bonus) messages.push('Все задания дня: +10 перьев');
+      if (messages.length) this.ui.toast(messages.join(' · '), 4200);
+      if (missionRes.completed.length || missionRes.bonus) this.haptic(20);
+
+      const medal = medalFor(runScore);
+      const next = nextSkin(soloNow);
+      const goal = next
+        ? {
+          label: 'До скина «' + next.name + '»',
+          value: (next.need - soloNow) + ' ' + plural(next.need - soloNow, ['очко', 'очка', 'очков']),
+          pct: clamp((soloNow - next.prev) / Math.max(1, next.need - next.prev), 0, 1)
+        }
+        : null;
+
+      const featherText = earned ? ' · +' + earned + ' ' + plural(earned, ['перо', 'пера', 'перьев']) : '';
+      let sub;
+      if (isDaily) {
+        sub = record
+          ? 'Сегодняшний рекорд обновлён' + featherText
+          : 'До рекорда дня ' + (best - runScore) + ' · лучший ' + best;
+      } else {
+        sub = record
+          ? 'Рекорд обновлён: ' + best + ' очков' + featherText
+          : 'До рекорда ' + (best - runScore) + ' ' + plural(best - runScore, ['очко', 'очка', 'очков']) + ' · лучший ' + best;
       }
 
       this.state = STATE.ROUND;
@@ -4309,20 +5186,19 @@
           ? (isDaily ? 'Новый рекорд дня!' : 'Новый рекорд!')
           : (isDaily ? 'Вызов дня пройден' : 'Полёт окончен'),
         tone: record ? 'win' : '',
-        sub: isDaily
-          ? (record ? 'Сегодняшний рекорд обновлён' : 'Лучший результат дня: ' + best + ' очков')
-          : (record ? 'Рекорд обновлён: ' + best + ' очков' : 'Лучший результат: ' + best + ' очков'),
-        me: this.me.score,
-        opp: best,
+        sub,
+        me: runScore,
+        opp: record ? bestBefore : best,
         oppLabel: isDaily ? 'Сегодня' : 'Рекорд',
         rematchLabel: 'Ещё раз',
-        status: isDaily ? 'Одинаковый seed у всех игроков' : this.lb.data.session.soloRuns + '-й забег',
-        pips: null
+        status: (isDaily ? 'Серия: ' + this.lb.effectiveStreak() + ' ' + plural(this.lb.effectiveStreak(), ['день', 'дня', 'дней']) : this.lb.data.session.soloRuns + '-й забег') + featherText + ' · Space — сразу',
+        pips: null,
+        medal,
+        goal
       });
+      this.ui.renderDailyCard();
       this.updateDailyLabel();
-    }
-
-    updateDailyLabel() {
+    }    updateDailyLabel() {
       const el = $('#daily-sub');
       if (!el) return;
       const best = this.lb.dailyBest(todayUTC());
@@ -4809,8 +5685,8 @@
         this.trailAcc += vdt;
         if (this.trailAcc > 0.085 && Math.abs(this.me.vy) > 90) {
           this.trailAcc = 0;
-          const sk = SPECIES[this.me.species] || SPECIES.ara;
-          this.particles.trail(BIRD_X - 16, this.me.y + 3, sk.wingAccent);
+          const style = this.trailStyle();
+          this.particles.trail(BIRD_X - 16, this.me.y + 3, style.color, style.kind);
         }
       }
 
@@ -4825,6 +5701,29 @@
         }
       } else if (this.state === STATE.ROUND || this.state === STATE.MATCH) {
         if (!this.me.alive) this.me.step(Math.min(vdt, 0.05));
+      }
+
+      // Линия личного рекорда: пересечение даёт отдельный всплеск.
+      if (this.state === STATE.PLAY && this.me.alive && !this.recordBeaten &&
+          this.recordDistance > 0 && this.me.distance >= this.recordDistance && !this.rollingBack) {
+        this.recordBeaten = true;
+        if (this.mode === 'daily') {
+          const d = Math.round(this.me.distance);
+          if (d > (this.lb.data.dailyDistance[this.dailyDate] || 0)) {
+            this.lb.data.dailyDistance[this.dailyDate] = d;
+            this.lb.save();
+          }
+        } else if (this.me.distance > (this.lb.data.bestDistance || 0)) {
+          this.lb.data.bestDistance = Math.round(this.me.distance);
+          this.lb.save();
+        }
+        this.ui.showBanner('Рекорд побит!', 1500);
+        this.audio.win();
+        this.haptic(25);
+        this.particles.sparkle(BIRD_X + 18, this.me.y, '#ffe45e');
+        this.particles.sparkle(BIRD_X + 6, this.me.y - 10, '#fff2a6');
+        this.spawnFloater('рекорд!', BIRD_X + 26, this.me.y - 42, '#ffe45e', true);
+        this.zoomPunch = Math.min(1.4, this.zoomPunch + 0.7);
       }
 
       // Результат показываем после короткой анимации падения.
@@ -4848,10 +5747,18 @@
       }
     }
 
+    speedForPipes(pipes) {
+      // Плавный разгон только в соло и дейли: в дуэли скорость общая
+      // и постоянная, чтобы игроки не получали разный темп.
+      if (this.mode === 'online') return SPEED;
+      const step = Math.floor(Math.max(0, pipes) / 10);
+      return SPEED * (1 + Math.min(0.18, step * 0.02));
+    }
+
     fixedStep() {
       this.tick++;
       this.elapsed += FIXED_DT;
-      this.me.step(FIXED_DT);
+      this.me.step(FIXED_DT, this.speedForPipes(this.me.pipes));
 
       if (this.me.alive) {
         this.checkProgress();
@@ -4898,10 +5805,12 @@
         const room = Math.min(this.me.y - pg.topHeight(), pg.bottomY() - this.me.y) - BIRD_R;
         if (room >= 0 && room <= 9) {
           this.me.score += 1;
+          this.me.nearMisses++;
           if (!silent) {
             this.spawnFloater('+1 впритирку', BIRD_X + 16, this.me.y - 42, '#a8f0ff');
             this.particles.sparkle(BIRD_X + 8, this.me.y, '#9fe8ff');
             this.audio.bonus(1);
+            this.haptic(8);
             this.zoomPunch = Math.min(1.2, this.zoomPunch + 0.45);
           }
         }
@@ -4916,14 +5825,16 @@
         const ringKey = -(i + 1);
         if (p.ring && !this.me.collected.has(ringKey)) {
           const ringDx = p.x + PIPE_W / 2 - this.me.distance;
-          if (ringDx <= SPEED * FIXED_DT + 8 && ringDx >= -8) {
+          if (ringDx <= this.speedForPipes(this.me.pipes) * FIXED_DT + 8 && ringDx >= -8) {
             this.me.collected.add(ringKey);
             if (Math.abs(this.me.y - p.ringY) <= 25) {
               this.me.ringStreak++;
+              this.me.rings++;
               const reward = 5 + Math.min(10, (this.me.ringStreak - 1) * 2);
               this.me.score += reward;
               if (!silent) {
                 this.audio.bonus(2);
+                this.haptic(12);
                 const combo = this.me.ringStreak > 1 ? ` · КОМБО x${this.me.ringStreak}` : '';
                 this.ui.showBanner(`ИДЕАЛЬНЫЙ ПРОЛЁТ! +${reward}${combo}`, 1050);
                 this.particles.sparkle(BIRD_X, this.me.y, '#ffe45e');
@@ -4944,6 +5855,7 @@
         if (dx * dx + dy * dy > 34 * 34) continue;
 
         this.me.collected.add(i);
+        this.me.fruits++;
         if (!silent) {
           this.ui.bump('me');
           this.particles.sparkle(BIRD_X + dx, this.me.y + dy, '#ffd166');
@@ -5106,6 +6018,7 @@
       }
 
       this.drawSky(ctx, night);
+      this.drawClouds(ctx, scroll, night);
       this.drawStars(ctx, night);
       this.drawSunMoon(ctx, night, scroll);
       this.drawAmbientSky(ctx, night, scroll);
@@ -5115,6 +6028,8 @@
       this.drawJungle(ctx, scroll * 0.17, night);
       this.drawHazeBand(ctx, 500, 130);
       this.drawMidLeaves(ctx, scroll * 0.34, night);
+
+      if (!inMenu && this.mode !== 'online') this.drawRecordLine(ctx, night);
 
       if (!inMenu) {
         this.drawPipes(ctx, night);
@@ -5167,6 +6082,51 @@
       }
       // Небольшой запас по краям, чтобы zoom-punch не открывал полосы.
       ctx.drawImage(this.skyCache, -8, -8, VW + 16, GROUND_Y + 56);
+    }
+
+    cloudSprite() {
+      if (this._cloudSprite) return this._cloudSprite;
+      const c = document.createElement('canvas');
+      c.width = 240;
+      c.height = 120;
+      const g = c.getContext('2d');
+      const puffs = [
+        [66, 76, 42], [112, 62, 50], [162, 72, 44],
+        [96, 86, 38], [142, 88, 36], [196, 86, 24]
+      ];
+      for (const p of puffs) {
+        const rg = g.createRadialGradient(p[0], p[1], p[2] * 0.15, p[0], p[1], p[2]);
+        rg.addColorStop(0, 'rgba(255,255,255,0.95)');
+        rg.addColorStop(0.55, 'rgba(255,255,255,0.72)');
+        rg.addColorStop(1, 'rgba(255,255,255,0)');
+        g.fillStyle = rg;
+        g.beginPath();
+        g.arc(p[0], p[1], p[2], 0, TAU);
+        g.fill();
+      }
+      this._cloudSprite = c;
+      return c;
+    }
+
+    drawClouds(ctx, scroll, night) {
+      const alpha = (1 - night * 0.75) * 0.55;
+      if (alpha < 0.04) return;
+      const spr = this.cloudSprite();
+      const list = [
+        [0.12, 92, 1.1, 0.028],
+        [0.55, 156, 0.8, 0.02],
+        [0.82, 66, 1.35, 0.034]
+      ];
+      ctx.save();
+      ctx.globalAlpha = alpha;
+      for (const item of list) {
+        const w = 240 * item[2];
+        const h = 120 * item[2];
+        const span = VW + 320;
+        const x = ((item[0] * VW - scroll * item[3]) % span + span) % span - 160;
+        ctx.drawImage(spr, x, item[1], w, h);
+      }
+      ctx.restore();
     }
 
     drawStars(ctx, night) {
@@ -5244,22 +6204,37 @@
     drawRidge(ctx, scrollScaled, parallax, baseY, step, colorKey, night, maxH) {
       const off = ((scrollScaled % step) + step) % step;
       const baseIndex = Math.floor(scrollScaled / step);
+      const n = Math.ceil(VW / step) + 2;
+
       ctx.fillStyle = col(colorKey, night);
       ctx.beginPath();
       ctx.moveTo(-step * 2, VH);
-      ctx.lineTo(-step * 2, baseY);
-      for (let i = -1; i <= Math.ceil(VW / step) + 2; i++) {
+      ctx.lineTo(-step * 2, baseY - 4);
+      for (let i = -1; i <= n; i++) {
         const x = i * step - off;
         const k = baseIndex + i;
-        const h = 46 + (hashString('ridge' + k) % maxH);
-        ctx.lineTo(x, baseY);
-        ctx.lineTo(x + step * 0.5, baseY - h);
-        ctx.lineTo(x + step, baseY);
+        const h = 40 + (hashString('ridge' + k) % maxH);
+        ctx.quadraticCurveTo(x + step * 0.5, baseY - h, x + step, baseY - 6);
       }
-      ctx.lineTo(VW + step * 2, baseY);
+      ctx.lineTo(VW + step * 2, baseY - 4);
       ctx.lineTo(VW + step * 2, VH);
       ctx.closePath();
       ctx.fill();
+
+      // светлая кромка хребта — объём без градиента на кадр
+      ctx.save();
+      ctx.strokeStyle = col(colorKey, Math.max(0, night - 0.35), 0.38);
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(-step, baseY - 6);
+      for (let i = -1; i <= n; i++) {
+        const x = i * step - off;
+        const k = baseIndex + i;
+        const h = 40 + (hashString('ridge' + k) % maxH);
+        ctx.quadraticCurveTo(x + step * 0.5, baseY - h, x + step, baseY - 6);
+      }
+      ctx.stroke();
+      ctx.restore();
     }
 
     drawJungle(ctx, scrollScaled, night) {
@@ -5267,43 +6242,75 @@
       const off = ((scrollScaled % step) + step) % step;
       const baseIndex = Math.floor(scrollScaled / step);
 
+      // дальний ярус
       ctx.fillStyle = col('jungleDark', night);
       ctx.beginPath();
       ctx.moveTo(-step, VH);
       for (let i = -1; i <= Math.ceil(VW / step) + 2; i++) {
         const x = i * step - off;
         const k = baseIndex + i;
-        const h = 40 + (hashString('j1' + k) % 58);
+        const h = 38 + (hashString('j1' + k) % 54);
         ctx.lineTo(x, 548);
-        ctx.quadraticCurveTo(x + step * 0.5, 548 - h * 1.7, x + step, 548);
+        ctx.quadraticCurveTo(x + step * 0.55, 548 - h * 1.8, x + step, 548);
       }
       ctx.lineTo(VW + step, VH);
       ctx.closePath();
       ctx.fill();
 
+      // стволы между кронами
+      ctx.save();
+      ctx.strokeStyle = col('jungleDark', night, 0.55);
+      ctx.lineWidth = 6;
+      ctx.lineCap = 'round';
+      for (let i = -1; i <= Math.ceil(VW / step) + 2; i++) {
+        const k = baseIndex + i;
+        if (hashString('trunk' + k) % 3 !== 0) continue;
+        const x = i * step - off + step * 0.5;
+        const h = 60 + (hashString('trunkh' + k) % 46);
+        ctx.beginPath();
+        ctx.moveTo(x, 560);
+        ctx.quadraticCurveTo(x + 6, 560 + h * 0.5, x + 2, 560 + h);
+        ctx.stroke();
+      }
+      ctx.restore();
+
+      // передний ярус
       ctx.fillStyle = col('jungle', night);
       ctx.beginPath();
       ctx.moveTo(-step, VH);
       for (let i = -1; i <= Math.ceil(VW / step) + 2; i++) {
         const x = i * step - off + 26;
         const k = baseIndex + i;
-        const h = 26 + (hashString('j2' + k) % 42);
+        const h = 24 + (hashString('j2' + k) % 40);
         ctx.lineTo(x, 566);
-        ctx.quadraticCurveTo(x + step * 0.5, 566 - h * 1.5, x + step, 566);
+        ctx.quadraticCurveTo(x + step * 0.5, 566 - h * 1.6, x + step, 566);
       }
       ctx.lineTo(VW + step, VH);
       ctx.closePath();
       ctx.fill();
+
+      // солнечная кромка на переднем ярусе
+      ctx.save();
+      ctx.strokeStyle = col('leaf', night, 0.3);
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      for (let i = -1; i <= Math.ceil(VW / step) + 2; i++) {
+        const x = i * step - off + 26;
+        const k = baseIndex + i;
+        const h = 24 + (hashString('j2' + k) % 40);
+        if (i === -1) ctx.moveTo(x, 566);
+        ctx.quadraticCurveTo(x + step * 0.5, 566 - h * 1.6, x + step, 566);
+      }
+      ctx.stroke();
+      ctx.restore();
     }
 
     drawMidLeaves(ctx, scrollScaled, night) {
       ctx.save();
-      ctx.fillStyle = col('leaf', night);
-      ctx.globalAlpha = 0.92;
       const sway = Math.sin(this.time * 0.6) * 6;
-      this.palmLeaf(ctx, -18, 300 + sway, -0.35, 116, 30, col('leaf', night));
-      this.palmLeaf(ctx, VW + 16, 258 - sway, Math.PI + 0.3, 104, 26, col('leaf', night));
-      this.palmLeaf(ctx, -10, 470 - sway * 0.6, -0.9, 92, 24, col('leafFront', night));
+      this.palmLeaf(ctx, -18, 300 + sway, -0.35, 118, 30, col('leaf', night));
+      this.palmLeaf(ctx, VW + 16, 258 - sway, Math.PI + 0.3, 106, 26, col('leaf', night));
+      this.palmLeaf(ctx, -10, 470 - sway * 0.6, -0.9, 94, 24, col('leafFront', night));
       ctx.restore();
     }
 
@@ -5311,20 +6318,37 @@
       ctx.save();
       ctx.translate(x, y);
       ctx.rotate(angle);
-      ctx.fillStyle = color;
+
+      // центральная жилка
+      ctx.strokeStyle = color;
+      ctx.globalAlpha = 0.92;
+      ctx.lineWidth = 2.2;
+      ctx.lineCap = 'round';
       ctx.beginPath();
       ctx.moveTo(0, 0);
-      ctx.quadraticCurveTo(len * 0.45, -width, len, -width * 0.18);
-      ctx.quadraticCurveTo(len * 0.5, width * 0.55, 0, 0);
-      ctx.fill();
-      ctx.globalAlpha *= 0.85;
-      for (let i = 1; i <= 6; i++) {
-        const t = i / 7;
+      ctx.quadraticCurveTo(len * 0.5, -width * 0.22, len, -width * 0.05);
+      ctx.stroke();
+
+      // листочки вдоль жилки
+      ctx.fillStyle = color;
+      const leaflets = this.lowPower ? 3 : 5;
+      for (let i = 1; i <= leaflets; i++) {
+        const t = i / (leaflets + 1);
         const px = len * t;
-        const py = -width * Math.sin(t * Math.PI) * 0.4;
-        ctx.beginPath();
-        ctx.ellipse(px, py + 4, len * 0.1, width * 0.16, -0.7, 0, TAU);
-        ctx.fill();
+        const py = -width * 0.42 * t * (1 - t) * 2 - width * 0.05 * t;
+        const l = len * 0.24 * (1 - t * 0.4);
+        for (let side = -1; side <= 1; side += 2) {
+          ctx.save();
+          ctx.translate(px, py);
+          ctx.rotate(side * (0.68 + (1 - t) * 0.18));
+          ctx.globalAlpha = 0.85 + (i % 2) * 0.1;
+          ctx.beginPath();
+          ctx.moveTo(0, 0);
+          ctx.quadraticCurveTo(l * 0.5, -l * 0.28, l, 0);
+          ctx.quadraticCurveTo(l * 0.5, l * 0.24, 0, 0);
+          ctx.fill();
+          ctx.restore();
+        }
       }
       ctx.restore();
     }
@@ -5332,38 +6356,119 @@
     drawGround(ctx, scroll, night) {
       const g = ctx.createLinearGradient(0, GROUND_Y, 0, VH);
       g.addColorStop(0, col('ground', night));
-      g.addColorStop(0.45, col('ground', night));
+      g.addColorStop(0.42, col('ground', night));
       g.addColorStop(1, col('groundDark', night));
       ctx.fillStyle = g;
       ctx.fillRect(0, GROUND_Y, VW, VH - GROUND_Y);
 
-      ctx.fillStyle = col('groundDark', night, 0.55);
-      ctx.fillRect(0, GROUND_Y, VW, 3);
+      // тёмная кромка и мягкая тень под ней
+      ctx.fillStyle = col('groundDark', night, 0.7);
+      ctx.fillRect(0, GROUND_Y, VW, 2.5);
+      ctx.fillStyle = col('groundDark', night, 0.18);
+      ctx.fillRect(0, GROUND_Y + 3, VW, 5);
 
-      // травинки, бегущие вместе с землёй
       const step = 26;
       const off = ((scroll % step) + step) % step;
-      ctx.strokeStyle = col('bambooDark', night, 0.55);
-      ctx.lineWidth = 2;
+
+      // травяные пучки: по два-три стебля
+      ctx.save();
+      ctx.lineCap = 'round';
       for (let i = -1; i < VW / step + 2; i++) {
         const x = i * step - off;
-        const h = 6 + (hashString('g' + Math.floor(i + scroll / step)) % 9);
+        const k = Math.floor(i + scroll / step);
+        const h = 6 + (hashString('g' + k) % 9);
+        ctx.strokeStyle = col('bambooDark', night, 0.5);
+        ctx.lineWidth = 1.7;
         ctx.beginPath();
         ctx.moveTo(x, GROUND_Y + 2);
-        ctx.quadraticCurveTo(x + 3, GROUND_Y - h * 0.6, x + 6, GROUND_Y - h);
+        ctx.quadraticCurveTo(x + 2, GROUND_Y - h * 0.6, x + 4, GROUND_Y - h);
         ctx.stroke();
+        if (h > 9) {
+          ctx.strokeStyle = col('leaf', night, 0.45);
+          ctx.lineWidth = 1.3;
+          ctx.beginPath();
+          ctx.moveTo(x + 2, GROUND_Y + 2);
+          ctx.quadraticCurveTo(x + 7, GROUND_Y - h * 0.5, x + 9, GROUND_Y - h * 0.85);
+          ctx.stroke();
+        }
+      }
+      ctx.restore();
+
+      // мелкие цветы
+      if (!this.lowPower) {
+        ctx.save();
+        for (let i = 0; i < 7; i++) {
+          const seed = hashString('fl' + (i + Math.floor(scroll / 140)));
+          const x = ((i * 83 + (scroll * 0.9)) % (VW + 40)) - 20;
+          const y = GROUND_Y + 20 + (seed % 44);
+          const r = 1.6 + (seed % 3) * 0.5;
+          ctx.fillStyle = seed % 2 ? 'rgba(255,236,160,0.85)' : 'rgba(255,168,180,0.8)';
+          for (let p = 0; p < 4; p++) {
+            const a = p * Math.PI / 2 + seed * 0.01;
+            ctx.beginPath();
+            ctx.ellipse(x + Math.cos(a) * r, y + Math.sin(a) * r * 0.7, r * 0.8, r * 0.55, a, 0, TAU);
+            ctx.fill();
+          }
+          ctx.fillStyle = 'rgba(255,255,220,0.9)';
+          ctx.beginPath();
+          ctx.arc(x, y, r * 0.5, 0, TAU);
+          ctx.fill();
+        }
+        ctx.restore();
       }
 
-      // фактура песка
-      ctx.fillStyle = col('groundDark', night, 0.35);
+      // фактура песка и камешки
+      ctx.fillStyle = col('groundDark', night, 0.28);
       const off2 = ((scroll * 0.6) % 44 + 44) % 44;
-      for (let i = 0; i < 22; i++) {
+      const grains = this.lowPower ? 12 : 20;
+      for (let i = 0; i < grains; i++) {
         const x = ((i * 37 + off2) % (VW + 40)) - 20;
         const y = GROUND_Y + 16 + ((i * 53) % 58);
         ctx.beginPath();
         ctx.ellipse(x, y, 4 + (i % 3), 1.6, 0, 0, TAU);
         ctx.fill();
       }
+      ctx.save();
+      ctx.fillStyle = col('groundDark', night, 0.45);
+      const stones = this.lowPower ? 4 : 7;
+      for (let i = 0; i < stones; i++) {
+        const x = ((i * 61 + scroll * 0.8) % (VW + 30)) - 15;
+        const y = GROUND_Y + 26 + ((i * 29) % 38);
+        ctx.beginPath();
+        ctx.ellipse(x, y, 2.6 + (i % 3), 1.8 + (i % 2), 0.4, 0, TAU);
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+
+    drawRecordLine(ctx, night) {
+      const rd = this.recordDistance;
+      if (!rd || rd < 1) return;
+      const x = BIRD_X + (rd - this.me.distance);
+      if (x < -50 || x > VW + 50) return;
+      ctx.save();
+      ctx.globalAlpha = this.recordBeaten ? 0.1 : 0.22;
+      ctx.strokeStyle = col('sun', night);
+      ctx.lineWidth = 1.4;
+      ctx.setLineDash([7, 9]);
+      ctx.beginPath();
+      ctx.moveTo(x, 0);
+      ctx.lineTo(x, GROUND_Y);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.globalAlpha = this.recordBeaten ? 0.25 : 0.6;
+      ctx.fillStyle = col('sun', night);
+      ctx.beginPath();
+      ctx.moveTo(x, 26);
+      ctx.lineTo(x + 15, 32);
+      ctx.lineTo(x, 38);
+      ctx.closePath();
+      ctx.fill();
+      ctx.font = '700 9px "Segoe UI", system-ui, sans-serif';
+      ctx.textAlign = x > VW - 80 ? 'right' : 'left';
+      ctx.fillStyle = 'rgba(255,255,255,0.55)';
+      ctx.fillText('РЕКОРД', x > VW - 80 ? x - 4 : x + 4, 20);
+      ctx.restore();
     }
 
     drawPipes(ctx, night) {
@@ -5407,34 +6512,61 @@
       const bn = night * 0.62;
       const g = ctx.createLinearGradient(x, 0, x + w, 0);
       g.addColorStop(0, col('bambooDark', bn));
-      g.addColorStop(0.22, col('bamboo', bn));
+      g.addColorStop(0.12, col('bamboo', bn));
+      g.addColorStop(0.3, col('bambooLight', bn));
       g.addColorStop(0.52, col('bambooLight', bn));
-      g.addColorStop(0.82, col('bamboo', bn));
+      g.addColorStop(0.76, col('bamboo', bn));
       g.addColorStop(1, col('bambooDark', bn));
       ctx.fillStyle = g;
       roundRect(ctx, x, y, w, h, 12);
       ctx.fill();
 
+      // продольные волокна
       ctx.save();
-      ctx.strokeStyle = col('bambooDark', bn, 0.65);
-      ctx.lineWidth = 2.5;
-      for (let ny = y + 30; ny < y + h - 8; ny += 46) {
+      ctx.globalAlpha = 0.2;
+      ctx.strokeStyle = col('bambooDark', bn);
+      ctx.lineWidth = 1;
+      for (let i = 0; i < 4; i++) {
+        const fx = x + 9 + (i * 13) % Math.max(8, w - 16);
         ctx.beginPath();
-        ctx.moveTo(x + 3, ny);
-        ctx.quadraticCurveTo(x + w / 2, ny + 5, x + w - 3, ny);
+        ctx.moveTo(fx, y + 6);
+        ctx.lineTo(fx + (i % 2 ? 1.2 : -1.2), y + h - 6);
         ctx.stroke();
-        ctx.globalAlpha = 0.35;
-        ctx.beginPath();
-        ctx.moveTo(x + 3, ny + 5);
-        ctx.quadraticCurveTo(x + w / 2, ny + 10, x + w - 3, ny + 5);
-        ctx.stroke();
-        ctx.globalAlpha = 1;
       }
       ctx.restore();
 
-      // блик
-      ctx.fillStyle = col('bambooLight', bn, 0.45);
-      roundRect(ctx, x + 7, y + 4, 7, Math.max(0, h - 8), 4);
+      // узлы: канавка, светлый валик и редкие побеги
+      ctx.save();
+      for (let ny = y + 34; ny < y + h - 10; ny += 48) {
+        ctx.strokeStyle = col('bambooDark', bn, 0.72);
+        ctx.lineWidth = 2.4;
+        ctx.beginPath();
+        ctx.moveTo(x + 2, ny);
+        ctx.quadraticCurveTo(x + w / 2, ny + 4.5, x + w - 2, ny);
+        ctx.stroke();
+        ctx.strokeStyle = col('bambooLight', bn, 0.5);
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.moveTo(x + 2, ny + 4);
+        ctx.quadraticCurveTo(x + w / 2, ny + 8.5, x + w - 2, ny + 4);
+        ctx.stroke();
+        if ((Math.floor(ny / 48) & 1) === 0) {
+          ctx.strokeStyle = col('bambooDark', bn, 0.55);
+          ctx.lineWidth = 1.3;
+          ctx.beginPath();
+          ctx.moveTo(x + w - 2, ny + 2);
+          ctx.quadraticCurveTo(x + w + 4, ny - 1, x + w + 6, ny - 7);
+          ctx.stroke();
+        }
+      }
+      ctx.restore();
+
+      // объём: блик слева и тень у правой кромки
+      ctx.fillStyle = col('bambooLight', bn, 0.5);
+      roundRect(ctx, x + 9, y + 5, 6.5, Math.max(0, h - 10), 3);
+      ctx.fill();
+      ctx.fillStyle = col('bambooDark', bn, 0.22);
+      roundRect(ctx, x + w - 9, y + 5, 6, Math.max(0, h - 10), 3);
       ctx.fill();
     }
 
@@ -5442,21 +6574,10 @@
       const w = PIPE_W + 12;
       const h = 26;
       const y = isTop ? edgeY - h + 6 : edgeY - 6;
+      const rimY = isTop ? y + h : y;
       const bn = night * 0.62;
-      const g = ctx.createLinearGradient(x - 6, 0, x + w, 0);
-      g.addColorStop(0, col('bambooDark', bn));
-      g.addColorStop(0.3, col('bambooLight', bn));
-      g.addColorStop(0.7, col('bamboo', bn));
-      g.addColorStop(1, col('bambooDark', bn));
-      ctx.fillStyle = g;
-      roundRect(ctx, x - 6, y, w, h, 9);
-      ctx.fill();
-      ctx.strokeStyle = col('bambooDark', bn, 0.5);
-      ctx.lineWidth = 2;
-      roundRect(ctx, x - 6, y, w, h, 9);
-      ctx.stroke();
 
-      // Контактная тень под шапкой: стык перестаёт выглядеть плоским.
+      // контактная тень: стык перестаёт выглядеть плоским
       ctx.save();
       ctx.globalAlpha = 0.34;
       ctx.fillStyle = col('bambooDark', bn);
@@ -5465,32 +6586,83 @@
       ctx.fill();
       ctx.restore();
 
-      // Светлая кромка сверху шапки.
-      ctx.save();
-      ctx.globalAlpha = 0.4;
-      ctx.strokeStyle = 'rgba(255,255,255,0.8)';
-      ctx.lineWidth = 1.2;
+      // тело шапки
+      const g = ctx.createLinearGradient(0, y, 0, y + h);
+      g.addColorStop(0, col('bambooLight', bn));
+      g.addColorStop(0.5, col('bamboo', bn));
+      g.addColorStop(1, col('bambooDark', bn));
+      ctx.fillStyle = g;
+      roundRect(ctx, x - 6, y, w, h, 9);
+      ctx.fill();
+
+      // тёмное устье трубы
+      ctx.fillStyle = col('bambooDark', bn, 0.92);
       ctx.beginPath();
-      ctx.moveTo(x - 3, y + 3);
-      ctx.quadraticCurveTo(x - 6 + w / 2, y - 1.5, x + w + 3, y + 3);
+      ctx.ellipse(x - 6 + w / 2, rimY, w * 0.42, 4.6, 0, 0, TAU);
+      ctx.fill();
+      ctx.fillStyle = 'rgba(0,0,0,0.28)';
+      ctx.beginPath();
+      ctx.ellipse(x - 6 + w / 2, rimY, w * 0.34, 3.0, 0, 0, TAU);
+      ctx.fill();
+
+      // светлая кромка устья
+      ctx.strokeStyle = col('bambooLight', bn, 0.7);
+      ctx.lineWidth = 1.3;
+      ctx.beginPath();
+      ctx.ellipse(x - 6 + w / 2, rimY - (isTop ? 1.6 : -1.6), w * 0.45, 5.0, 0, 0, TAU);
       ctx.stroke();
+
+      // боковой контур
+      ctx.strokeStyle = col('bambooDark', bn, 0.5);
+      ctx.lineWidth = 1.6;
+      roundRect(ctx, x - 6, y, w, h, 9);
+      ctx.stroke();
+
+      // мох на внешней стороне шапки
+      ctx.save();
+      ctx.fillStyle = col('leaf', bn, 0.48);
+      for (let i = 0; i < 3; i++) {
+        const mx = x - 2 + (i * 23) % (w - 12);
+        const my = isTop ? y + 3 + (i % 2) * 4 : y + h - 5 - (i % 2) * 4;
+        ctx.beginPath();
+        ctx.ellipse(mx, my, 4.5 + (i % 2) * 2, 2.0, -0.18, 0, TAU);
+        ctx.fill();
+      }
       ctx.restore();
     }
 
     drawPipeLeaves(ctx, cx, cy, night, phase, up) {
       ctx.save();
-      ctx.fillStyle = col('leaf', night);
-      ctx.globalAlpha = 0.95;
       const dir = up ? -1 : 1;
-      for (let i = 0; i < 3; i++) {
-        const a = phase + i * 1.1;
-        const len = 22 + i * 5;
+      const leaves = this.lowPower ? 2 : 4;
+      for (let i = 0; i < leaves; i++) {
+        const a = phase + i * 0.9;
+        const len = 19 + i * 4;
         ctx.save();
-        ctx.translate(cx + (i - 1) * 12, cy);
-        ctx.rotate(dir * (0.5 + Math.sin(a) * 0.12) + (i - 1) * 0.5);
-        ctx.beginPath();
-        ctx.ellipse(len * 0.5, 0, len * 0.55, 5.5, 0, 0, TAU);
+        ctx.translate(cx + (i - (leaves - 1) / 2) * 8, cy);
+        ctx.rotate(dir * (0.42 + Math.sin(a) * 0.14) + (i - (leaves - 1) / 2) * 0.34);
+        ctx.fillStyle = col('leaf', night, 0.96);
+        featherShape(ctx, 0, 0, 0, len, 4.0);
         ctx.fill();
+        ctx.globalAlpha = 0.55;
+        ctx.strokeStyle = col('leafFront', night);
+        ctx.lineWidth = 0.8;
+        ctx.beginPath();
+        ctx.moveTo(2, 0);
+        ctx.lineTo(len - 2, 0);
+        ctx.stroke();
+        ctx.globalAlpha = 0.5;
+        for (let k = 1; k <= (this.lowPower ? 1 : 2); k++) {
+          const px = len * (k / 3);
+          ctx.beginPath();
+          ctx.moveTo(px, 0);
+          ctx.lineTo(px + 4.5, -2.6);
+          ctx.stroke();
+          ctx.beginPath();
+          ctx.moveTo(px, 0);
+          ctx.lineTo(px + 4.5, 2.6);
+          ctx.stroke();
+        }
         ctx.restore();
       }
       ctx.restore();
@@ -5519,23 +6691,40 @@
       ctx.save();
       ctx.translate(x, y);
       ctx.rotate(Math.sin(this.time * 1.8) * 0.08);
-      ctx.shadowColor = '#ffd84a';
-      ctx.shadowBlur = this.lowPower ? 4 : 10;
-      ctx.strokeStyle = '#fff1a6';
-      ctx.lineWidth = 5;
+      const g = ctx.createLinearGradient(-14, -21, 14, 21);
+      g.addColorStop(0, '#fff7cc');
+      g.addColorStop(0.42, '#ffd75e');
+      g.addColorStop(0.74, '#e0a11c');
+      g.addColorStop(1, '#b07410');
+      ctx.shadowColor = 'rgba(255,216,74,0.8)';
+      ctx.shadowBlur = this.lowPower ? 4 : 12;
+      ctx.strokeStyle = g;
+      ctx.lineWidth = 4.2;
       ctx.beginPath();
       ctx.ellipse(0, 0, 15, 21, 0, 0, TAU);
       ctx.stroke();
       ctx.shadowBlur = 0;
-      ctx.strokeStyle = '#e7a91d';
-      ctx.lineWidth = 2;
+      // внутренняя тень
+      ctx.strokeStyle = 'rgba(120,70,10,0.5)';
+      ctx.lineWidth = 1.2;
       ctx.beginPath();
-      ctx.ellipse(0, 0, 10, 16, 0, 0, TAU);
+      ctx.ellipse(0, 0, 12.2, 18.1, 0, 0, TAU);
       ctx.stroke();
-      ctx.fillStyle = '#fff4bd';
-      ctx.globalAlpha = 0.85;
+      // бегущий блик
+      const a0 = (this.time * 1.7) % TAU;
+      ctx.strokeStyle = 'rgba(255,255,238,0.95)';
+      ctx.lineWidth = 1.5;
       ctx.beginPath();
-      ctx.arc(-5, -12, 2.2, 0, TAU);
+      ctx.ellipse(0, 0, 15, 21, 0, a0, a0 + 0.7);
+      ctx.stroke();
+      // подвеска-искра
+      ctx.fillStyle = '#fff8d2';
+      ctx.beginPath();
+      ctx.moveTo(0, -25.2);
+      ctx.lineTo(2.1, -21.6);
+      ctx.lineTo(0, -18.2);
+      ctx.lineTo(-2.1, -21.6);
+      ctx.closePath();
       ctx.fill();
       ctx.restore();
     }
@@ -5545,46 +6734,124 @@
       ctx.translate(x, y);
 
       if (kind === 1) {
-        // банан
-        ctx.rotate(-0.5);
-        ctx.strokeStyle = '#ffd23f';
-        ctx.lineWidth = 6;
-        ctx.lineCap = 'round';
-        ctx.beginPath();
-        ctx.arc(0, 0, 9, 0.25, Math.PI - 0.25);
-        ctx.stroke();
-        ctx.strokeStyle = '#c99a12';
-        ctx.lineWidth = 2;
-        ctx.beginPath();
-        ctx.arc(0, 0, 9, 2.6, 3.1);
-        ctx.stroke();
+        // гроздь бананов: задний плод, затем передний
+        for (let i = 1; i >= 0; i--) {
+          ctx.save();
+          ctx.translate(i ? -7 : 0, i ? 6 : 0);
+          ctx.rotate(i ? 0.14 : -0.42);
+          ctx.scale(i ? 0.8 : 1, i ? 0.8 : 1);
+          if (i) ctx.globalAlpha = 0.85;
+          const bg = ctx.createLinearGradient(-9, -6, 8, 9);
+          bg.addColorStop(0, '#fff0a3');
+          bg.addColorStop(0.45, '#ffd84d');
+          bg.addColorStop(1, '#dfa019');
+          ctx.fillStyle = bg;
+          ctx.beginPath();
+          ctx.moveTo(-8.6, 7.2);
+          ctx.quadraticCurveTo(-4.5, -9.5, 8.4, -7.6);
+          ctx.quadraticCurveTo(5.2, -1.8, 2.2, 4.4);
+          ctx.quadraticCurveTo(-2.6, 10.8, -8.6, 7.2);
+          ctx.closePath();
+          ctx.fill();
+          ctx.strokeStyle = 'rgba(255,250,190,0.7)';
+          ctx.lineWidth = 1.1;
+          ctx.beginPath();
+          ctx.moveTo(-7.2, 5.6);
+          ctx.quadraticCurveTo(-3.6, -7.4, 7.2, -6.2);
+          ctx.stroke();
+          ctx.fillStyle = '#8a5a12';
+          ctx.beginPath();
+          ctx.ellipse(-8.4, 7.0, 1.5, 1.0, 0.5, 0, TAU);
+          ctx.fill();
+          ctx.fillStyle = '#6f7a22';
+          ctx.beginPath();
+          ctx.ellipse(8.2, -7.4, 1.5, 1.0, -0.5, 0, TAU);
+          ctx.fill();
+          ctx.restore();
+        }
       } else if (kind === 2) {
         // манго
-        ctx.fillStyle = '#ff9f1c';
+        ctx.rotate(-0.18);
+        const mg = ctx.createRadialGradient(-3, -4, 1, 0, 1, 11);
+        mg.addColorStop(0, '#ffe37a');
+        mg.addColorStop(0.45, '#ffb02e');
+        mg.addColorStop(1, '#e8552f');
+        ctx.fillStyle = mg;
         ctx.beginPath();
-        ctx.ellipse(0, 0, 9.5, 11, -0.3, 0, TAU);
+        ctx.ellipse(0, 0, 8.8, 10.6, -0.28, 0, TAU);
         ctx.fill();
-        ctx.fillStyle = '#ff5d5d';
+        ctx.globalAlpha = 0.55;
+        ctx.fillStyle = '#ff4f4f';
         ctx.beginPath();
-        ctx.ellipse(2.5, 2.5, 5.5, 6.5, -0.3, 0, TAU);
+        ctx.ellipse(3.2, 3.0, 4.6, 5.6, -0.35, 0, TAU);
         ctx.fill();
-        ctx.fillStyle = '#3fae5a';
+        ctx.globalAlpha = 1;
+        ctx.fillStyle = 'rgba(255,255,230,0.55)';
         ctx.beginPath();
-        ctx.ellipse(6, -10, 4.5, 2, -0.7, 0, TAU);
+        ctx.ellipse(-3.2, -3.8, 3.0, 4.2, -0.4, 0, TAU);
         ctx.fill();
+        const lg = ctx.createLinearGradient(2, -8, 12, -15);
+        lg.addColorStop(0, '#2f8f4a');
+        lg.addColorStop(1, '#61c26a');
+        ctx.fillStyle = lg;
+        ctx.beginPath();
+        ctx.moveTo(4.6, -8.6);
+        ctx.quadraticCurveTo(8.4, -14.6, 13.2, -13.2);
+        ctx.quadraticCurveTo(10.4, -8.4, 4.6, -8.6);
+        ctx.closePath();
+        ctx.fill();
+        ctx.strokeStyle = 'rgba(20,80,35,0.65)';
+        ctx.lineWidth = 0.6;
+        ctx.beginPath();
+        ctx.moveTo(5.2, -8.9);
+        ctx.lineTo(12.0, -12.6);
+        ctx.stroke();
+        ctx.strokeStyle = '#6b4a1f';
+        ctx.lineWidth = 1.2;
+        ctx.beginPath();
+        ctx.moveTo(1.6, -8.4);
+        ctx.lineTo(4.4, -9.0);
+        ctx.stroke();
       } else {
         // звезда
         const pulse = 1 + Math.sin(this.time * 6) * 0.08;
         ctx.scale(pulse, pulse);
         ctx.shadowColor = 'rgba(255,231,120,0.9)';
-        ctx.shadowBlur = 14;
-        ctx.fillStyle = '#ffe36e';
-        starPath(ctx, 0, 0, 11, 5);
+        ctx.shadowBlur = this.lowPower ? 5 : 14;
+        const sg = ctx.createRadialGradient(0, 0, 1, 0, 0, 12);
+        sg.addColorStop(0, '#fffbe0');
+        sg.addColorStop(0.5, '#ffe36e');
+        sg.addColorStop(1, '#f0a91e');
+        ctx.fillStyle = sg;
+        starPath(ctx, 0, 0, 11.5, 5);
         ctx.fill();
         ctx.shadowBlur = 0;
-        ctx.fillStyle = 'rgba(255,255,255,0.75)';
-        starPath(ctx, 0, 0, 4, 5);
+        ctx.globalAlpha = 0.3;
+        ctx.fillStyle = '#fff6b0';
+        for (let i = 0; i < 5; i++) {
+          const a = -Math.PI / 2 + i * TAU / 5;
+          ctx.beginPath();
+          ctx.moveTo(0, 0);
+          ctx.lineTo(Math.cos(a) * 4.4, Math.sin(a) * 4.4);
+          ctx.lineTo(Math.cos(a + 0.45) * 10.4, Math.sin(a + 0.45) * 10.4);
+          ctx.closePath();
+          ctx.fill();
+        }
+        ctx.globalAlpha = 1;
+        ctx.fillStyle = 'rgba(255,255,255,0.8)';
+        starPath(ctx, 0, 0, 4.2, 5);
         ctx.fill();
+        ctx.save();
+        ctx.rotate(this.time * 2.4);
+        ctx.strokeStyle = 'rgba(255,255,235,0.9)';
+        ctx.lineWidth = 1.2;
+        ctx.beginPath();
+        ctx.moveTo(0, -14.5);
+        ctx.lineTo(0, -10.5);
+        ctx.moveTo(-2, -12.5);
+        ctx.lineTo(2, -12.5);
+        ctx.stroke();
+        ctx.restore();
       }
 
       ctx.restore();
@@ -5718,28 +6985,41 @@
       const t = (local - 0.1) / 0.52;
       const fromLeft = (hashString('vine' + idx) & 1) === 0;
       const x0 = (fromLeft ? 42 : VW - 42) + (fromLeft ? 1 : -1) * t * (VW - 84);
-      const sway = Math.sin(this.time * 1.3 + idx) * 9;
+      const sway = Math.sin(this.time * 1.3 + idx) * 16;
       const len = VH * (0.26 + (hashString('vlen' + idx) % 12) / 100);
       ctx.save();
-      ctx.strokeStyle = col('leafFront', night, 0.55);
-      ctx.lineWidth = 3.2;
+      ctx.strokeStyle = col('leafFront', night, 0.62);
+      ctx.lineWidth = 4.6;
       ctx.lineCap = 'round';
       ctx.beginPath();
       ctx.moveTo(x0, -10);
       ctx.quadraticCurveTo(x0 + sway, len * 0.55, x0 + sway * 1.6, len);
       ctx.stroke();
-      for (let i = 1; i <= 4; i++) {
-        const p = i / 5;
+      ctx.strokeStyle = col('leafFront', night, 0.28);
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      ctx.moveTo(x0 - 1.2, -8);
+      ctx.quadraticCurveTo(x0 + sway - 1.2, len * 0.55, x0 + sway * 1.6 - 1.2, len);
+      ctx.stroke();
+      for (let i = 1; i <= 5; i++) {
+        const p = i / 6;
         const px = x0 + sway * p * 1.2;
         const py = len * p;
         const dir = i % 2 ? 1 : -1;
         ctx.save();
         ctx.translate(px, py);
-        ctx.rotate(dir * (0.5 + Math.sin(this.time * 1.6 + i) * 0.12));
-        ctx.fillStyle = col('leafFront', night, 0.5);
-        ctx.beginPath();
-        ctx.ellipse(16, 0, 18, 6, 0, 0, TAU);
+        ctx.rotate(dir * (0.55 + Math.sin(this.time * 1.4 + i) * 0.1) + (fromLeft ? 0 : Math.PI));
+        ctx.globalAlpha = 0.5;
+        ctx.fillStyle = col('leafFront', night);
+        featherShape(ctx, 0, 0, 0, 20 + (i % 3) * 4, 5.4);
         ctx.fill();
+        ctx.globalAlpha = 0.7;
+        ctx.strokeStyle = col('leaf', night, 0.5);
+        ctx.lineWidth = 0.7;
+        ctx.beginPath();
+        ctx.moveTo(2, 0);
+        ctx.lineTo(16 + (i % 3) * 4, 0);
+        ctx.stroke();
         ctx.restore();
       }
       ctx.restore();
