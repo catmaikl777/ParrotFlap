@@ -354,7 +354,7 @@ button:disabled { opacity: 0.42; cursor: default; transform: none; }
   margin-bottom: 7px;
 }
 
-input[type="text"] {
+input[type="text"], input[type="password"] {
   width: 100%;
   font: inherit;
   color: var(--text);
@@ -367,9 +367,11 @@ input[type="text"] {
   transition: border-color 0.15s ease, box-shadow 0.15s ease;
 }
 
-html[data-theme="light"] input[type="text"] { background: rgba(255, 255, 255, 0.8); }
+html[data-theme="light"] input[type="text"],
+html[data-theme="light"] input[type="password"] { background: rgba(255, 255, 255, 0.8); }
 
-input[type="text"]:focus {
+input[type="text"]:focus,
+input[type="password"]:focus {
   border-color: var(--accent-2);
   box-shadow: 0 0 0 3px rgba(47, 212, 196, 0.18);
 }
@@ -430,24 +432,34 @@ input[type="text"]:focus {
 /* ---------- лобби ---------- */
 .lobby-wait { margin-top: 16px; display: flex; flex-direction: column; gap: 10px; }
 
-.lobby-code-box {
+.lobby-code-inline {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px;
   border: 1px dashed var(--line);
-  border-radius: 14px;
-  padding: 10px 12px;
+  border-radius: 12px;
   background: rgba(0, 0, 0, 0.16);
 }
 
-.lobby-code-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
+.lobby-code-inline small {
+  font-size: 10px;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--muted);
 }
 
-.lobby-code-row strong {
-  font-size: 26px;
-  letter-spacing: 0.24em;
+.lobby-code-inline strong {
+  margin-left: auto;
+  font-size: 15px;
+  letter-spacing: 0.18em;
   color: var(--accent);
+  font-variant-numeric: tabular-nums;
+}
+
+.lobby-code-inline .icon-btn {
+  padding: 4px 8px;
+  font-size: 11px;
 }
 
 .status-line {
@@ -459,6 +471,44 @@ input[type="text"]:focus {
 
 .status-line.ok { color: var(--ok); }
 .status-line.bad { color: var(--accent-3); }
+.status-line[data-tone="good"] { color: var(--ok); }
+.status-line[data-tone="bad"] { color: var(--accent-3); }
+.status-line[data-tone="warn"] { color: #f2c14e; }
+
+.advanced-block,
+.lobby-manual {
+  margin: 10px 0 4px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: rgba(0, 0, 0, 0.12);
+}
+
+.advanced-block summary,
+.lobby-manual summary {
+  cursor: pointer;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+.advanced-block[open] summary,
+.lobby-manual[open] summary {
+  color: var(--text);
+  margin-bottom: 10px;
+}
+
+.advanced-block .fineprint,
+.lobby-manual .fineprint {
+  margin: 0 0 10px;
+}
+
+.field.grow {
+  flex: 1;
+  min-width: 0;
+}
 
 .lobby-peer {
   display: flex;
@@ -949,13 +999,24 @@ html[data-theme="light"] .tabs { background: rgba(14, 92, 84, 0.07); }
   text-align: left;
 }
 
+.room-row[data-room] { cursor: pointer; }
+
 .room-row:hover { border-color: rgba(47, 212, 196, 0.45); background: rgba(47, 212, 196, 0.08); }
 
-.room-row strong {
-  font-size: 14px;
-  letter-spacing: 0.12em;
-  color: var(--accent);
-  font-variant-numeric: tabular-nums;
+.room-main {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.room-row .room-main strong {
+  font-size: 13.5px;
+  letter-spacing: 0;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .room-row small { font-size: 10.5px; color: var(--muted); }
@@ -964,11 +1025,34 @@ html[data-theme="light"] .tabs { background: rgba(14, 92, 84, 0.07); }
   display: flex;
   flex-direction: column;
   align-items: flex-end;
-  gap: 1px;
+  gap: 3px;
   font-size: 10px;
   color: var(--muted);
   white-space: nowrap;
 }
+
+.enter-pill {
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: var(--accent);
+  color: #06201d;
+  font-weight: 800;
+  font-size: 10.5px;
+}
+
+.room-row.is-mine {
+  border-color: rgba(47, 212, 196, 0.5);
+  background: rgba(47, 212, 196, 0.1);
+  cursor: default;
+}
+
+.room-row.is-mine:hover {
+  border-color: rgba(47, 212, 196, 0.5);
+  background: rgba(47, 212, 196, 0.1);
+}
+
+.room-row.is-mine .room-main strong,
+.room-row.is-mine .room-meta { color: var(--accent); }
 
 .rooms-empty {
   padding: 11px;

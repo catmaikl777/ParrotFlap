@@ -153,6 +153,22 @@
     redundancy: 3,
     warnOnRelayFailure: false
   };
+
+  const STUN_SERVERS = [
+    { urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'] },
+    { urls: 'stun:stun.cloudflare.com:3478' }
+  ];
+
+  function buildTurnConfig(settings) {
+    const raw = settings && settings.turnUrl ? String(settings.turnUrl).trim() : '';
+    if (!raw) return null;
+    const urls = raw.split(/[\s,]+/).map(s => s.trim()).filter(Boolean);
+    if (!urls.length) return null;
+    const entry = { urls };
+    if (settings.turnUser) entry.username = String(settings.turnUser);
+    if (settings.turnPass) entry.credential = String(settings.turnPass);
+    return [entry];
+  }
   const SETTINGS_KEY = 'parrotflap.settings.v2';
   const LB_KEY = 'parrotflap.lb.v2';
 
@@ -164,7 +180,10 @@
     effects: true,
     trail: 'species',
     frame: 'none',
-    haptics: true
+    haptics: true,
+    turnUrl: '',
+    turnUser: '',
+    turnPass: ''
   };
 
   /* ============================ звук ============================== */
@@ -1891,7 +1910,9 @@
         appId: APP_ID,
         maxUsers: 2,
         identity: fresh ? 'none' : 'local',
-        relayConfig: RELAY_CONFIG
+        relayConfig: RELAY_CONFIG,
+        rtcConfig: { iceServers: STUN_SERVERS },
+        turnConfig: buildTurnConfig(this.settings)
       };
 
       try {
@@ -1902,7 +1923,7 @@
         this.selfPeerId = self.peerId || '';
         this.setStatus('waiting');
         this.startLoops();
-        this.gameToast('Комната ' + code + ' создана. Ждём соперника.');
+        this.gameToast('Комната создана. Ждём соперника.');
       } catch (err) {
         console.warn('[ParrotFlap] join failed', err);
         this.setStatus('error');
@@ -1929,11 +1950,29 @@
       room.onPeerJoin(ctx => this.handlePeerJoin(ctx));
       room.onPeerLeave(ctx => this.handlePeerLeave(ctx));
       room.onError(err => {
-        console.warn('[ParrotFlap] room error', err && err.code, err && err.message);
-        if (err && err.code === 'room-full') this.gameToast('Комната заполнена (максимум 2 игрока)');
-        if (err && err.code === 'peer-connect-failed') {
-          this.gameToast('Не удалось установить прямое соединение. Нужен TURN или другая сеть.');
+        const code = err && err.code;
+        if (code === 'room-full') this.gameToast('Комната заполнена (максимум 2 игрока)');
+        if (code === 'peer-connect-failed') {
+          const hasTurn = err.turnConfigured != null
+            ? !!err.turnConfigured
+            : !!(this.settings && this.settings.turnUrl);
+          const now = Date.now();
+          if (!this.turnWarnAt || now - this.turnWarnAt > 8000) {
+            this.turnWarnAt = now;
+            this.gameToast(hasTurn
+              ? 'Соединение не установилось даже через TURN. Проверьте TURN в настройках.'
+              : 'Прямое соединение не установилось. Укажите TURN-сервер в настройках.');
+            if (this.game && this.game.ui) {
+              this.game.ui.showBanner(hasTurn ? 'TURN не помог' : 'Нужен TURN для этой сети', 2800);
+              if (this.game.state === STATE.LOBBY) {
+                this.game.ui.setLobbyStatus('Соединение не установилось. Укажи TURN в настройках.', 'bad');
+              }
+            }
+            if (this.game && this.game.haptic) this.game.haptic(20);
+          }
+          return;
         }
+        console.warn('[ParrotFlap] room error', code, err && err.message);
       });
     }
 
@@ -2985,7 +3024,9 @@
       try {
         const room = this.joinRoomFn({
           appId: 'parrotflap.p2p.duel.lobby.v1',
-          relayConfig: RELAY_CONFIG
+          relayConfig: RELAY_CONFIG,
+          rtcConfig: { iceServers: STUN_SERVERS },
+          turnConfig: buildTurnConfig(this.game.settings)
         }, 'world');
         this.room = room;
         this.act = room.makeAction('pf-lobby');
@@ -3189,6 +3230,10 @@
         setTrail: $('#set-trail'),
         setFrame: $('#set-frame'),
         setHaptics: $('#set-haptics'),
+        setTurnUrl: $('#set-turn-url'),
+        setTurnUser: $('#set-turn-user'),
+        setTurnPass: $('#set-turn-pass'),
+        turnTestStatus: $('#turn-test-status'),
         featherBalance: $('#feather-balance'),
         streakBadge: $('#streak-badge'),
         featherBadge: $('#feather-badge'),
@@ -3439,7 +3484,31 @@
       if (!box) return;
       box.textContent = '';
 
+      const mine = this.game && this.game.cloud ? this.game.cloud.myRoom : null;
+      if (mine && state === 'on') {
+        const own = document.createElement('div');
+        own.className = 'room-row is-mine';
+
+        const main = document.createElement('span');
+        main.className = 'room-main';
+        const name = document.createElement('strong');
+        name.textContent = 'Твоя комната';
+        const mode = document.createElement('small');
+        mode.textContent = MODE_NAMES[mine.mode] || 'Дуэль';
+        main.appendChild(name);
+        main.appendChild(mode);
+
+        const meta = document.createElement('span');
+        meta.className = 'room-meta';
+        meta.textContent = 'ждём соперника';
+
+        own.appendChild(main);
+        own.appendChild(meta);
+        box.appendChild(own);
+      }
+
       if (!list || !list.length) {
+        if (mine && state === 'on') return;
         const d = document.createElement('div');
         d.className = 'rooms-empty';
         if (state === 'on') d.textContent = 'Открытых комнат нет. Создай свою — её увидят все.';
@@ -3457,17 +3526,24 @@
         btn.dataset.room = r.code;
 
         const left = document.createElement('span');
-        const code = document.createElement('strong');
-        code.textContent = r.code;
+        left.className = 'room-main';
+        const name = document.createElement('strong');
+        name.textContent = r.name || 'Хост';
         const mode = document.createElement('small');
-        mode.textContent = '  ' + (MODE_NAMES[r.mode] || 'Дуэль');
-        left.appendChild(code);
+        mode.textContent = MODE_NAMES[r.mode] || 'Дуэль';
+        left.appendChild(name);
         left.appendChild(mode);
 
         const meta = document.createElement('span');
         meta.className = 'room-meta';
+        const enter = document.createElement('span');
+        enter.className = 'enter-pill';
+        enter.textContent = 'Войти';
         const age = Math.max(0, Math.round((t - r.ts) / 1000));
-        meta.textContent = (r.name || 'Хост') + ' · ' + (age < 3 ? 'сейчас' : age + ' с');
+        const when = document.createElement('small');
+        when.textContent = age < 3 ? 'сейчас' : age + ' с';
+        meta.appendChild(enter);
+        meta.appendChild(when);
 
         btn.appendChild(left);
         btn.appendChild(meta);
@@ -3862,6 +3938,9 @@
       this.renderCosmetic('trail', TRAILS, this.el.setTrail, s.trail);
       this.renderCosmetic('frame', FRAMES, this.el.setFrame, s.frame);
       this.el.setName.value = s.name || '';
+      if (this.el.setTurnUrl) this.el.setTurnUrl.value = s.turnUrl || '';
+      if (this.el.setTurnUser) this.el.setTurnUser.value = s.turnUser || '';
+      if (this.el.setTurnPass) this.el.setTurnPass.value = s.turnPass || '';
       this.renderDailyCard();
     }
 
@@ -3933,6 +4012,8 @@
       this.audio = new AudioManager(this.settings);
       this.lb = new Leaderboard();
       this.net = new NetworkManager();
+      this.net.game = this;
+      this.net.settings = this.settings;
       this.cloud = new CloudService(this);
       this.lobby = new LobbyService(this);
       this.net.gameName = this.settings.name || 'Попугай';
@@ -4124,8 +4205,9 @@
       });
       on('#btn-refresh-rooms', 'click', () => {
         const list = this.cloud.roomList();
+        const total = list.length + (this.cloud.myRoom ? 1 : 0);
         this.ui.renderRooms(list, this.roomsState());
-        this.ui.toast(list.length ? 'Комнат в списке: ' + list.length : 'Открытых комнат пока нет');
+        this.ui.toast(total ? 'Комнат в списке: ' + total : 'Открытых комнат пока нет');
       });
       const roomList = $('#room-list');
       if (roomList) {
@@ -4222,6 +4304,17 @@
           this.haptic(10);
         });
       });
+      if (this.ui.el.setTurnUrl && this.ui.el.setTurnUser && this.ui.el.setTurnPass) {
+        for (const inp of [this.ui.el.setTurnUrl, this.ui.el.setTurnUser, this.ui.el.setTurnPass]) {
+          inp.addEventListener('input', () => {
+            this.settings.turnUrl = this.ui.el.setTurnUrl.value.trim();
+            this.settings.turnUser = this.ui.el.setTurnUser.value.trim();
+            this.settings.turnPass = this.ui.el.setTurnPass.value;
+            this.saveSettings();
+          });
+        }
+      }
+      on('#btn-turn-test', 'click', () => this.testTurn());
       for (const pair of [['#set-trail', 'trail'], ['#set-frame', 'frame']]) {
         const box = $(pair[0]);
         const kind = pair[1];
@@ -4717,6 +4810,12 @@
       const input = $('#room-code');
       if (input) input.value = '';
       this.ui.renderRooms(this.cloud.roomList(), this.roomsState());
+      if (this.roomsTimer) clearInterval(this.roomsTimer);
+      this.roomsTimer = setInterval(() => {
+        if (this.ui.current === 'lobby') {
+          this.ui.renderRooms(this.cloud.roomList(), this.roomsState());
+        }
+      }, 4000);
     }
 
     quickMatch() {
@@ -4757,6 +4856,10 @@
       if (this.lobbyTimer) {
         clearTimeout(this.lobbyTimer);
         this.lobbyTimer = null;
+      }
+      if (this.roomsTimer) {
+        clearInterval(this.roomsTimer);
+        this.roomsTimer = null;
       }
       this.state = STATE.MENU;
       this.mode = 'solo';
@@ -4843,7 +4946,7 @@
 
       try {
         await this.net.connect(code);
-        this.ui.setLobbyStatus('Комната ' + code + '. Ждём соперника…', 'ok');
+        this.ui.setLobbyStatus('Комната создана. Ждём соперника…', 'ok');
         // Комната появляется в общем списке, пока в ней нет соперника.
         this.cloud.announceRoom({
           code,
@@ -4855,7 +4958,7 @@
         if (this.lobbyTimer) clearTimeout(this.lobbyTimer);
         this.lobbyTimer = setTimeout(() => {
           if (this.state === STATE.LOBBY && !this.net.peer) {
-            this.ui.setLobbyStatus('Пока никто не подключился. Проверь код или зайди в комнату из списка выше.', 'bad');
+            this.ui.setLobbyStatus('Комната уже в списке. Ждём соперника…', 'ok');
           }
         }, 12000);
       } catch (err) {
@@ -5057,6 +5160,70 @@
         navigator.vibrate(ms);
       } catch (err) {
         /* вибрация не критична */
+      }
+    }
+
+    async testTurn() {
+      const status = this.ui.el.turnTestStatus;
+      const setStatus = (text, tone) => {
+        if (!status) return;
+        status.textContent = text;
+        status.dataset.tone = tone || '';
+      };
+      if (typeof RTCPeerConnection === 'undefined') {
+        setStatus('Браузер не поддерживает WebRTC.', 'bad');
+        return;
+      }
+      const turn = buildTurnConfig(this.settings);
+      const servers = [...STUN_SERVERS, ...(turn || [])];
+      setStatus('Проверяю ICE-кандидатов…');
+      let pc = null;
+      try {
+        pc = new RTCPeerConnection({ iceServers: servers });
+        const candidates = [];
+        pc.addEventListener('icecandidate', e => {
+          if (e.candidate) candidates.push(e.candidate.candidate || '');
+        });
+        const gathered = new Promise(resolve => {
+          const timer = setTimeout(resolve, 7000);
+          pc.addEventListener('icegatheringstatechange', () => {
+            if (pc.iceGatheringState === 'complete') {
+              clearTimeout(timer);
+              resolve();
+            }
+          });
+          if (pc.iceGatheringState === 'complete') {
+            clearTimeout(timer);
+            resolve();
+          }
+        });
+        pc.createDataChannel('turn-test');
+        const offer = await pc.createOffer();
+        await pc.setLocalDescription(offer);
+        await gathered;
+
+        const relay = candidates.filter(c => / typ relay/.test(c));
+        const srflx = candidates.filter(c => / typ srflx/.test(c));
+        if (relay.length) {
+          setStatus('TURN работает: найден relay-кандидат.', 'good');
+          this.ui.toast('TURN работает');
+        } else if (turn) {
+          setStatus('TURN не ответил. Проверьте URL, логин и пароль.', 'bad');
+        } else if (srflx.length) {
+          setStatus('STUN работает. Для строгого NAT добавьте TURN.', 'warn');
+        } else {
+          setStatus('Кандидаты не найдены. Проверьте сеть и URL TURN.', 'bad');
+        }
+      } catch (err) {
+        setStatus('Ошибка проверки: ' + (err && err.message ? err.message : err), 'bad');
+      } finally {
+        if (pc) {
+          try {
+            pc.close();
+          } catch (err) {
+            /* ignore */
+          }
+        }
       }
     }
 

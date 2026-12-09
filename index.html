@@ -118,16 +118,7 @@
     <section class="screen" data-screen="lobby" hidden>
       <div class="panel">
         <h2>Онлайн-дуэль</h2>
-        <p class="panel-sub">Один код — одна комната. Соперник вводит его у себя.</p>
-
-        <div class="field">
-          <label for="room-code">Код комнаты</label>
-          <div class="code-row">
-            <input id="room-code" type="text" inputmode="latin" autocomplete="off" spellcheck="false"
-                   maxlength="8" placeholder="ABC123" aria-label="Код комнаты">
-            <button id="btn-random" class="icon-btn" type="button" title="Случайный код">⟳</button>
-          </div>
-        </div>
+        <p class="panel-sub">Нажми «Создать» — комната появится в списке. Соперник войдёт одним нажатием.</p>
 
         <div class="field">
           <span class="label">Режим</span>
@@ -145,10 +136,7 @@
           </div>
         </div>
 
-        <div class="row">
-          <button id="btn-create" class="primary grow" type="button">Создать</button>
-          <button id="btn-join" class="grow" type="button">Войти по коду</button>
-        </div>
+        <button id="btn-create" class="primary wide-btn" type="button">Создать комнату</button>
 
         <div class="rooms-block">
           <div class="rooms-head">
@@ -161,13 +149,24 @@
           </div>
         </div>
 
-        <div id="lobby-wait" class="lobby-wait" hidden>
-          <div class="lobby-code-box">
-            <span class="label">Код для соперника</span>
-            <div class="lobby-code-row">
-              <strong id="lobby-code">------</strong>
-              <button id="btn-copy" class="icon-btn" type="button" title="Скопировать">Копировать</button>
+        <details class="lobby-manual">
+          <summary>Войти по коду</summary>
+          <div class="field">
+            <label for="room-code">Код комнаты</label>
+            <div class="code-row">
+              <input id="room-code" type="text" inputmode="latin" autocomplete="off" spellcheck="false"
+                     maxlength="8" placeholder="ABC123" aria-label="Код комнаты">
+              <button id="btn-random" class="icon-btn" type="button" title="Случайный код">⟳</button>
             </div>
+          </div>
+          <button id="btn-join" class="wide-btn" type="button">Войти по коду</button>
+        </details>
+
+        <div id="lobby-wait" class="lobby-wait" hidden>
+          <div class="lobby-code-inline">
+            <small>Код для друга</small>
+            <strong id="lobby-code">------</strong>
+            <button id="btn-copy" class="icon-btn" type="button" title="Скопировать">Копировать</button>
           </div>
           <p id="lobby-status" class="status-line">Подключаюсь к сигнальной сети…</p>
           <div class="lobby-peer" id="lobby-peer" hidden>
@@ -297,6 +296,26 @@
             <button data-haptics-value="off" type="button">Выключена</button>
           </div>
         </div>
+        <details class="advanced-block">
+          <summary>Не соединяется? TURN-сервер</summary>
+          <p class="fineprint">Для строгого NAT и корпоративных сетей нужен TURN. Подойдёт Metered, Cloudflare, Twilio или свой coturn.</p>
+          <div class="field">
+            <label for="set-turn-url">URL TURN</label>
+            <input id="set-turn-url" type="text" autocomplete="off" spellcheck="false" placeholder="turn:host:3478">
+          </div>
+          <div class="row">
+            <div class="field grow">
+              <label for="set-turn-user">Логин</label>
+              <input id="set-turn-user" type="text" autocomplete="off" placeholder="username">
+            </div>
+            <div class="field grow">
+              <label for="set-turn-pass">Пароль</label>
+              <input id="set-turn-pass" type="password" autocomplete="off" placeholder="credential">
+            </div>
+          </div>
+          <button id="btn-turn-test" class="small ghost-btn" type="button">Проверить TURN</button>
+          <p id="turn-test-status" class="status-line"></p>
+        </details>
         <div class="field">
           <label for="set-name">Имя в дуэли</label>
           <input id="set-name" type="text" maxlength="14" autocomplete="off" placeholder="Попугай">
